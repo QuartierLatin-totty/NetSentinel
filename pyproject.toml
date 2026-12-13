@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "netsentinel"
+version = "0.0.1"
+description = "Linux network monitoring & defensive security platform"
+requires-python = ">=3.12"
+dependencies = []  # Phase 1 は標準ライブラリのみ。dpkt はDNS解析を扱う段階で追加する
+
+[project.scripts]
+netsentinel = "netsentinel.cli.netsentinel:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"netsentinel.api" = ["static/*"]  # ダッシュボードの HTML / CSS / JS
+
+[tool.pytest.ini_options]
+# インストールしなくても `pytest` だけでテストできるようにする
+pythonpath = ["src"]
+testpaths = ["tests"]

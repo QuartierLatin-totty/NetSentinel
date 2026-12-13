@@ -1,0 +1,106 @@
+"""deploy/ の配布物が、コードとずれていないことの検査(systemd ユニット・設定の例)。"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from netsentinel.cli.service_cmd import EX_CONFIG
+from netsentinel.config import example_toml, parse_config
+from netsentinel.config.schema import AppConfig
+
+DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
+
+
+def unit(name: str) -> dict[str, list[str]]:
+    """ユニットファイルの `キー=値` を、(セクションを問わず)キー → 値のリストにする。"""
+    out: dict[str, list[str]] = {}
+    for line in (DEPLOY / name).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "[")) or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out.setdefault(k, []).append(v)
+    return out
+
+
+def test_sample_toml_is_exactly_the_built_in_example_and_loads() -> None:
+    text = (DEPLOY / "netsentinel.toml").read_text(encoding="utf-8")
+    assert text == example_toml()  # コードの例を変えたら、deploy も更新する(ずれを検出する)
+    assert parse_config(text) == AppConfig()  # 例の値は、既定値と同じ(例を読み込んでも、挙動が変わらない)
+
+
+def test_core_unit_is_unprivileged_and_hardened() -> None:
+    u = unit("netsentinel.service")
+    assert u["User"] == ["netsentinel"] and u["Group"] == ["netsentinel"]  # root で動かさない
+    assert u["CapabilityBoundingSet"] == [""] and u["AmbientCapabilities"] == [""]  # capabilities なし(CAP_NET_RAW は agent だけ)
+    assert u["NoNewPrivileges"] == ["yes"] and u["ProtectSystem"] == ["strict"] and u["MemoryDenyWriteExecute"] == ["yes"]
+    assert "AF_PACKET" not in u["RestrictAddressFamilies"][0]  # core は生ソケットを開かない
+    assert set(u["RestrictAddressFamilies"][0].split()) == {"AF_UNIX", "AF_INET", "AF_INET6"}
+    assert u["UMask"] == ["0077"]
+
+
+def test_core_unit_uses_notify_watchdog_and_does_not_restart_on_config_errors() -> None:
+    u = unit("netsentinel.service")
+    assert u["Type"] == ["notify"] and u["NotifyAccess"] == ["main"]
+    assert int(u["WatchdogSec"][0]) >= 10  # tick(既定 1 秒)より十分長い
+    assert u["RestartPreventExitStatus"] == [str(EX_CONFIG)]  # コードの終了コードと一致
+    assert u["Restart"] == ["on-failure"]
+    assert int(u["TimeoutStopSec"][0]) > AppConfig().service.shutdown_timeout_s  # 停止処理(残りの保存)を待てる
+
+
+def test_core_unit_runs_the_run_subcommand_with_the_installed_config() -> None:
+    u = unit("netsentinel.service")
+    cmd = u["ExecStart"][0]
+    assert "netsentinel.cli.netsentinel run" in cmd and "/etc/netsentinel/netsentinel.toml" in cmd
+    assert u["EnvironmentFile"] == ["-/etc/netsentinel/netsentinel.env"]  # DSN(秘密)は設定ファイルではなく、ここ
+    assert unit("netsentinel.service")["Wants"] == ["netsentinel-agent.service"]  # Requires ではない: agent が落ちても core は止まらない
+
+
+def test_units_agree_on_the_runtime_directory_and_group() -> None:
+    agent, core = unit("netsentinel-agent.service"), unit("netsentinel.service")
+    assert agent["Group"] == core["Group"] == ["netsentinel"]  # core は agent のソケット(0750 / netsentinel グループ)に入れる
+    assert AppConfig().agent.run_dir == Path("/run") / agent["RuntimeDirectory"][0]
+
+
+def test_agent_unit_still_has_only_cap_net_raw() -> None:
+    a = unit("netsentinel-agent.service")
+    assert a["AmbientCapabilities"] == ["CAP_NET_RAW"] and a["CapabilityBoundingSet"] == ["CAP_NET_RAW"]
+
+
+def test_responder_unit_has_only_cap_net_admin_and_no_ip_sockets() -> None:
+    r = unit("netsentinel-responder.service")
+    assert r["AmbientCapabilities"] == ["CAP_NET_ADMIN"] and r["CapabilityBoundingSet"] == ["CAP_NET_ADMIN"]  # CAP_NET_RAW も root も持たない
+    assert r["User"] == ["netsentinel-responder"] and r["NoNewPrivileges"] == ["yes"]
+    assert set(r["RestrictAddressFamilies"][0].split()) == {"AF_UNIX", "AF_NETLINK"}  # TCP/UDP は開けない・生パケットも開けない
+    assert "PrivateNetwork" not in r  # ホストの nftables を操作する
+    assert r["ProtectSystem"] == ["strict"] and r["MemoryDenyWriteExecute"] == ["yes"] and r["UMask"] == ["0077"]
+
+
+def test_responder_unit_agrees_with_core_on_group_socket_and_limits() -> None:
+    from netsentinel.response.config import ResponseConfig
+    from netsentinel.responder.app import DEFAULT_SOCKET
+    r, core = unit("netsentinel-responder.service"), unit("netsentinel.service")
+    assert r["Group"] == core["Group"] == ["netsentinel"]  # core はソケットのあるディレクトリ(0750 / netsentinel グループ)に入れる
+    assert ResponseConfig().socket == str(DEFAULT_SOCKET) == "/run/" + r["RuntimeDirectory"][0] + "/responder.sock"
+    text = (DEPLOY / "netsentinel-responder.service").read_text(encoding="utf-8")
+    cmd = " ".join(text.split("ExecStart=", 1)[1].split("\n\n", 1)[0].replace("\\\n", " ").split()).split(" Restart=")[0]  # 行継続を畳む
+    assert "-m netsentinel.responder" in cmd and "--allow-uid" in cmd and "--protect" in cmd  # 上限と守る対象を、明示している
+    assert "--fake-backend" not in cmd and "--remove-table-on-exit" not in cmd  # 本番のユニットに、検証用の指定を入れない
+    assert "responder" not in core["ExecStart"][0]  # core は responder を起動しない(別ユニット)
+    assert core["CapabilityBoundingSet"] == [""]  # core は、responder と連携しても特権を持たない
+
+
+@pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="systemd-analyze が無い")
+def test_systemd_analyze_accepts_the_unit_syntax(tmp_path) -> None:
+    for name in ("netsentinel.service", "netsentinel-agent.service", "netsentinel-responder.service"):
+        copy = tmp_path / name
+        copy.write_text((DEPLOY / name).read_text(encoding="utf-8"))
+        proc = subprocess.run(["systemd-analyze", "verify", str(copy)], capture_output=True, text=True, timeout=30, check=False)
+        # 実行ファイルが、この環境に無い(/opt/netsentinel/venv)ことだけは、無視する。それ以外の指摘(未知のキー、値の誤り)は失敗
+        problems = [ln for ln in (proc.stdout + proc.stderr).splitlines()
+                    if ln.strip() and "is not executable" not in ln and "No such file" not in ln]
+        assert not problems, problems

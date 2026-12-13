@@ -1,0 +1,86 @@
+"""検知器の共通の形。
+
+検知器は、パケット(`on_packets`)かフロー(`on_flow`)を見て、疑わしければ `emit(Alert)` を呼ぶ。
+重複の抑制・許可リスト・保存・ログは DetectionEngine の仕事なので、検知器は「見つけたら毎回 emit する」だけでよい。
+
+守ること:
+  * **状態は必ず上限つき**にする(攻撃者は、送信元・宛先・名前を好きなだけ増やせる)。
+  * 時間は、パケット・フローの時刻(ts_ns)と tick(now_ns) だけを使う(壁時計を読まない。pcap の再生でも同じ結果になる)。
+  * 入力の想定外(読めないパケットなど)で例外を出さない。出しても、DetectionEngine が隔離する。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+
+from netsentinel.core.models import Alert, FlowRecord, PacketSummary, RawFrame
+from netsentinel.detect.netset import IpSet
+
+Emit = Callable[[Alert], None]
+
+
+@dataclass(frozen=True, slots=True)
+class DetectContext:
+    home: IpSet  # 「内部」のアドレス
+    loopback_ifindexes: frozenset[int] = field(default_factory=frozenset)  # IN 側の複製を数えない IF
+
+
+class Detector:
+    name = ""
+    cooldown_s = 300.0  # 同じ (種類, 送信元, 宛先) のアラートを、この秒数のあいだ 1 回にまとめる
+    key_by_dst = True  # False: 重複の判定に宛先を使わない(同じ送信元が多数の宛先に同じことをしても、1 件にまとめる)
+    wants_packets = False
+    wants_flows = False
+
+    def __init__(self, emit: Emit, ctx: DetectContext) -> None:
+        self._emit = emit
+        self.ctx = ctx
+
+    def on_packets(self, frames: Sequence[RawFrame], summaries: Sequence[PacketSummary]) -> None:
+        pass
+
+    def on_flow(self, record: FlowRecord) -> None:
+        pass
+
+    def tick(self, now_ns: int) -> None:
+        """時間が進んだ(壁時計の周期処理、または再生中の最新のパケット時刻)。古い状態を捨て、確定した集計を判定する。"""
+
+    def close(self) -> None:
+        """終了: まだ判定していない集計を判定する。"""
+
+    def tracked(self) -> int:
+        """いま覚えている状態の数(上限が効いているかの監視用)。"""
+        return 0
+
+
+NS = 1_000_000_000
+
+
+class SecondClock:
+    """1 秒ごとの集計を区切る。時刻はパケットの ts_ns(と tick)から。`on_close(sec)` は、その秒が終わったときに 1 回だけ呼ばれる。
+
+    パケットの時刻が少し巻き戻っても(取り込みの順序の乱れ)、いまの秒に数える(過去の秒を開き直さない)。
+    """
+
+    def __init__(self, on_close: Callable[[int], None]) -> None:
+        self.sec: int | None = None
+        self._on_close = on_close
+
+    def advance(self, ts_ns: int) -> None:
+        sec = ts_ns // NS
+        if self.sec is None:
+            self.sec = sec
+        elif sec > self.sec:
+            closed, self.sec = self.sec, sec
+            self._on_close(closed)
+
+    def tick(self, now_ns: int) -> None:
+        if self.sec is not None and now_ns // NS > self.sec:
+            closed, self.sec = self.sec, None
+            self._on_close(closed)
+
+    def flush(self) -> None:
+        if self.sec is not None:
+            closed, self.sec = self.sec, None
+            self._on_close(closed)

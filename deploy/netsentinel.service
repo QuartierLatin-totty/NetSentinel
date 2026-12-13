@@ -1,0 +1,74 @@
+# NetSentinel core(サービス本体)の systemd ユニット(サンプル)
+#
+# 配置:  sudo cp deploy/netsentinel.service /etc/systemd/system/
+#        sudo install -d -o root -g netsentinel -m 0750 /etc/netsentinel
+#        sudo install -o root -g netsentinel -m 0640 deploy/netsentinel.toml /etc/netsentinel/netsentinel.toml   # 編集して使う
+# 前提:  netsentinel-agent.service(同じ deploy/ にある)が入っていること。docs/service.md の手順を済ませていること。
+# 有効化: sudo systemctl daemon-reload && sudo systemctl enable --now netsentinel
+#
+# このユニットの core は **特権を持たない**(capabilities なし・root でもない)。パケットは agent から Unix ソケットで受け取る。
+# agent が落ちていても、先に起動しても構わない(core は再接続し続ける)。DB が落ちていても止まらない(保存だけが待つ)。
+# PostgreSQL を使うとき: 接続文字列(パスワードを含む)は設定ファイルに書かず、
+#   /etc/netsentinel/netsentinel.env(root:netsentinel 0640 以下)に NETSENTINEL_DSN=... として置く。
+#
+# API(任意。docs/api.md): 設定の [api] enabled = true にすると、127.0.0.1:8765 に読み取り専用の API が付く(ループバックだけ)。
+#   トークン: sudo -u netsentinel netsentinel api token --write /etc/netsentinel/api.token(0600)→ [api] token_file に指定。
+#   このユニットの RestrictAddressFamilies(AF_INET / AF_INET6)で足りる。root では起動しない(このユニットは root ではない)。
+#
+# ※ WSL2 では systemd が無効なことがあります(/etc/wsl.conf の [boot] systemd=true が必要)。
+#    このファイルの文法は `systemd-analyze verify` で確認できますが、WSL2 上での実起動は未検証です。
+
+[Unit]
+Description=NetSentinel core (network monitoring, unprivileged)
+Wants=netsentinel-agent.service
+After=network.target netsentinel-agent.service
+
+[Service]
+# Type=notify: 取り込みの準備ができたら READY=1、生きている間は WATCHDOG=1 を送ってくる(止まったら systemd が再起動する)
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+User=netsentinel
+Group=netsentinel
+EnvironmentFile=-/etc/netsentinel/netsentinel.env
+ExecStart=/opt/netsentinel/venv/bin/python -m netsentinel.cli.netsentinel run --config /etc/netsentinel/netsentinel.toml
+# 停止(SIGTERM)で、残りのフローと通信量を保存してから終わる。その猶予(設定の shutdown_timeout_s より少し長く)
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=3
+# 終了コード 78 = 設定の誤り(未知のキー、新しすぎる DB スキーマ、agent に拒否された、など)。待っても直らないので、再起動を繰り返さない
+RestartPreventExitStatus=78
+# /var/lib/netsentinel を作る(SQLite の DB の置き場所)。0750: netsentinel だけ
+StateDirectory=netsentinel
+StateDirectoryMode=0750
+
+# --- 権限: 何も持たない ---
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+# --- 封じ込め ---
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Unix ソケット(agent・sd_notify)と、PostgreSQL への TCP だけ
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

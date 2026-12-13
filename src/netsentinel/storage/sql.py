@@ -1,0 +1,590 @@
+"""SQL の Repository(SQLite と PostgreSQL に共通)。違いは Dialect と Connector に閉じ込めてある。
+
+* ドライバは DB-API(sqlite3 / psycopg)。psycopg は PostgreSQL を使うときだけ import する(標準ライブラリだけで動くため)。
+* 接続は 1 本を、ロックで直列化して使う(家庭 LAN の規模では足りる。書き込みはバッチで、別スレッド)。
+* 失敗は StorageError に包む。待てば直るもの(接続断・ロック・ディスクの一時的な不足)は retryable=True。
+  接続が壊れたら捨てて、次の呼び出しで張り直す(PostgreSQL の再起動から自動で復帰する)。
+* SQL に、利用者の入力(アドレス・ポートなど)は、**すべてプレースホルダ**で渡す。文字列連結で作るのは、固定の列名だけ。
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import sqlite3
+import threading
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Protocol
+
+from netsentinel.core.errors import StorageError
+from netsentinel.core.redact import redact_dsn
+from netsentinel.core.models import (
+    PURGE_KINDS,
+    TERMINAL_STATUSES,
+    ActionRecord,
+    Alert,
+    AuditEntry,
+    Counters,
+    EndReason,
+    FlowQuery,
+    FlowRecord,
+    HealthEvent,
+    RunInfo,
+    Severity,
+    StorageCounts,
+    TcpState,
+    TrafficPoint,
+    TrafficRow,
+)
+from netsentinel.storage.memory import UPDATABLE_FIELDS, check_update_fields, dump_details, legal_from
+from netsentinel.storage.schema import (
+    COUNTER_COLUMNS,
+    LATEST_VERSION,
+    MIGRATION_TABLE,
+    MIGRATIONS,
+    POSTGRES,
+    SQLITE,
+    Dialect,
+)
+
+_NS = 1_000_000_000
+_ADVISORY_KEY = 0x4E535F4D49  # "NS_MI": migrate の同時実行を防ぐ PostgreSQL の advisory lock
+_SQLITE_RETRYABLE = {5, 6, 10, 13, 14}  # BUSY, LOCKED, IOERR, FULL, CANTOPEN(基本コード)
+
+FLOW_COLUMNS = (
+    "run_id", "flow_id", "segment", "ip_version", "proto", "vlan", "client_addr", "client_port", "server_addr",
+    "server_port", "start_ns", "end_ns", "c2s_packets", "c2s_bytes", "c2s_payload", "s2c_packets", "s2c_bytes",
+    "s2c_payload", "c2s_tcp_flags", "s2c_tcp_flags", "syn_count", "fin_count", "rst_count", "anomalous_packets",
+    "tcp_state", "midstream", "answered", "end_reason",
+)
+_FLOW_SELECT = ", ".join(FLOW_COLUMNS)
+_FLOW_INSERT = (f"INSERT INTO flows ({_FLOW_SELECT}) VALUES ({', '.join('?' * len(FLOW_COLUMNS))}) "
+                "ON CONFLICT (run_id, flow_id, segment) DO NOTHING")
+_ACTION_COLUMNS = ("id", "created_ns", "updated_ns", "status", "direction", "addr", "ttl_s", "expires_ns", "source", "detector", "kind",
+                   "severity", "alert_ts_ns", "reason", "actor", "error")
+_ACTION_SELECT = ", ".join(_ACTION_COLUMNS)
+_COUNTER_LIST = ", ".join(COUNTER_COLUMNS)
+_TRAFFIC_UPSERT = (
+    f"INSERT INTO traffic_minutes (start_s, {_COUNTER_LIST}) VALUES (?, {', '.join('?' * len(COUNTER_COLUMNS))}) "
+    f"ON CONFLICT (start_s) DO UPDATE SET " + ", ".join(f"{c} = traffic_minutes.{c} + excluded.{c}" for c in COUNTER_COLUMNS))
+
+
+class Connector(Protocol):
+    dialect: Dialect
+
+    def connect(self) -> Any: ...
+
+    def describe(self) -> str: ...
+
+
+class SqliteConnector:
+    dialect = SQLITE
+
+    def __init__(self, path: str | Path, *, busy_timeout_ms: int = 5000) -> None:
+        self._path = str(path)
+        self._busy_ms = busy_timeout_ms
+
+    def describe(self) -> str:
+        return f"sqlite:{self._path}"
+
+    def connect(self) -> sqlite3.Connection:
+        path = self._path
+        if path != ":memory:":
+            parent = Path(path).parent
+            if not parent.is_dir():
+                raise StorageError(f"DB の置き場所がありません: {parent}")
+            try:  # 他のユーザーに読ませない(0600)。すでにあれば、そのまま使う
+                os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
+            except OSError as exc:
+                raise StorageError(f"DB ファイルを開けません: {path}: {exc.strerror or exc}") from exc
+        try:
+            conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=self._busy_ms / 1000)
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute(f"PRAGMA busy_timeout = {int(self._busy_ms)}")
+            if path != ":memory:":
+                self._enable_wal(conn)
+                conn.execute("PRAGMA synchronous = NORMAL")
+        except sqlite3.Error as exc:
+            raise StorageError(f"SQLite を開けません: {exc}", retryable=_sqlite_retryable(exc)) from exc
+        return conn
+
+
+    def _enable_wal(self, conn: sqlite3.Connection) -> None:
+        """WAL にする。別のプロセスが同時に初期化中だと、busy_timeout を待たずに「locked」で失敗することがある(journal_mode の切り替えの性質)。
+        その間は短く待って再試行する(2 つの core・CLI が同時に起動しても、どちらも失敗しない)。"""
+        deadline = time.monotonic() + self._busy_ms / 1000
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if not _sqlite_retryable(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+
+
+class PostgresConnector:
+    dialect = POSTGRES
+
+    def __init__(self, dsn: str, *, connect_timeout_s: int = 5) -> None:
+        self._dsn = dsn
+        self._timeout = connect_timeout_s
+
+    def describe(self) -> str:
+        return "postgres"  # DSN(パスワードを含みうる)は、ログにも例外にも出さない
+
+    def connect(self) -> Any:
+        try:
+            import psycopg  # noqa: PLC0415 - PostgreSQL を使うときだけ必要
+        except ImportError as exc:
+            raise StorageError("PostgreSQL には psycopg(v3)が必要です: pip install 'psycopg[binary]'") from exc
+        try:
+            return psycopg.connect(self._dsn, autocommit=True, connect_timeout=self._timeout, application_name="netsentinel")
+        except Exception as exc:  # noqa: BLE001
+            raise StorageError(f"PostgreSQL に接続できません: {_safe_message(exc, self._dsn)}", retryable=True) from exc
+
+
+def _safe_message(exc: BaseException, secret: str = "") -> str:
+    text = str(exc).replace("\n", " ")
+    if secret:
+        text = text.replace(secret, "<dsn>")
+    return redact_dsn(text)
+
+
+def _sqlite_retryable(exc: BaseException) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) in _SQLITE_RETRYABLE
+    text = str(exc).lower()
+    return any(w in text for w in ("locked", "busy", "disk", "full", "i/o"))
+
+
+def _retryable(exc: BaseException) -> bool:
+    if isinstance(exc, sqlite3.Error):
+        return isinstance(exc, sqlite3.OperationalError) and _sqlite_retryable(exc)
+    return any(c.__name__ in ("OperationalError", "InterfaceError") for c in type(exc).__mro__)
+
+
+class SqlRepository:
+    def __init__(self, connector: Connector) -> None:
+        self._connector = connector
+        self._dialect = connector.dialect
+        self._lock = threading.RLock()
+        self._conn: Any = None
+        self._closed = False
+
+    # ---------------------------------------------------------------- 接続・トランザクション
+    def _connection(self) -> Any:
+        if self._conn is None:
+            self._conn = self._connector.connect()
+        return self._conn
+
+    def _drop_connection(self) -> None:
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001, S110 - すでに壊れている接続の後始末
+                pass
+
+    def _run(self, work: Callable[[Any], Any], *, write: bool = True) -> Any:
+        """1 つのトランザクションで work(cursor) を実行する。失敗したらロールバックして StorageError。"""
+        with self._lock:
+            if self._closed:
+                raise StorageError("閉じた Repository は使えません")
+            conn = self._connection()
+            cur = conn.cursor()
+            begin = "BEGIN IMMEDIATE" if (write and self._dialect.name == "sqlite") else "BEGIN"
+            try:
+                cur.execute(begin)
+                result = work(cur)
+                cur.execute("COMMIT")
+                return result
+            except StorageError:
+                self._rollback(cur)
+                raise
+            except Exception as exc:  # noqa: BLE001 - ドライバの例外を StorageError にそろえる
+                self._rollback(cur)
+                retry = _retryable(exc)
+                if retry and self._dialect.name == "postgres":
+                    self._drop_connection()  # 接続断かもしれない: 次は張り直す
+                raise StorageError(f"{self._connector.describe()}: {_safe_message(exc)}", retryable=retry) from exc
+            finally:
+                try:
+                    cur.close()
+                except Exception:  # noqa: BLE001, S110
+                    pass
+
+    def _rollback(self, cur: Any) -> None:
+        try:
+            cur.execute("ROLLBACK")
+        except Exception:  # noqa: BLE001 - ROLLBACK もできない = 接続が壊れている
+            self._drop_connection()
+
+    def _exec(self, cur: Any, sql: str, params: Sequence[Any] = ()) -> Any:
+        cur.execute(self._dialect.convert(sql), tuple(params))
+        return cur
+
+    # ---------------------------------------------------------------- スキーマ
+    def _table_exists(self, cur: Any, name: str) -> bool:
+        if self._dialect.name == "sqlite":
+            return self._exec(cur, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone() is not None
+        return self._exec(cur, "SELECT to_regclass(?) IS NOT NULL", (name,)).fetchone()[0] is True
+
+    def _applied(self, cur: Any) -> list[tuple[int, str, str]]:
+        rows = self._exec(cur, "SELECT version, name, checksum FROM schema_migrations ORDER BY version").fetchall()
+        return [(int(v), str(n), str(c)) for v, n, c in rows]
+
+    def schema_version(self) -> int:
+        def work(cur: Any) -> int:
+            if not self._table_exists(cur, "schema_migrations"):
+                return 0
+            return max((v for v, _, _ in self._applied(cur)), default=0)
+
+        return int(self._run(work, write=False))
+
+    def migrate(self) -> list[int]:
+        d = self._dialect
+
+        def work(cur: Any) -> list[int]:
+            if d.name == "postgres":
+                self._exec(cur, "SELECT pg_advisory_xact_lock(?)", (_ADVISORY_KEY,))
+            self._exec(cur, MIGRATION_TABLE)
+            applied = self._applied(cur)
+            known = {m.version: m for m in MIGRATIONS}
+            newest = max((v for v, _, _ in applied), default=0)
+            if newest > LATEST_VERSION:
+                raise StorageError(f"DB のスキーマ(version {newest})が、このプログラム(最新 {LATEST_VERSION})より新しいです。"
+                                   "プログラムを更新してください(古いプログラムでは触りません)")
+            if [v for v, _, _ in applied] != list(range(1, newest + 1)):
+                raise StorageError("適用済みの migration に欠けがあります(DB が手で変更された可能性)")
+            for version, name, checksum in applied:
+                if checksum != known[version].checksum(d):
+                    raise StorageError(f"migration {version}({name})のチェックサムが一致しません: 適用済みのスキーマが改変されています")
+            done: list[int] = []
+            for m in MIGRATIONS:
+                if m.version <= newest:
+                    continue
+                for stmt in m.statements(d):
+                    self._exec(cur, stmt)
+                self._exec(cur, "INSERT INTO schema_migrations (version, name, checksum, applied_ns) VALUES (?, ?, ?, ?)",
+                           (m.version, m.name, m.checksum(d), time.time_ns()))
+                done.append(m.version)
+            return done
+
+        return list(self._run(work))
+
+    # ---------------------------------------------------------------- run
+    def start_run(self, started_ns: int, iface: str = "", meta: dict | None = None) -> int:
+        def work(cur: Any) -> int:
+            row = self._exec(cur, "INSERT INTO runs (started_ns, iface, meta) VALUES (?, ?, ?) RETURNING id",
+                             (started_ns, iface, json.dumps(meta or {}, sort_keys=True, ensure_ascii=False))).fetchone()
+            return int(row[0])
+
+        return int(self._run(work))
+
+    def end_run(self, run_id: int, ended_ns: int, reason: str) -> None:
+        def work(cur: Any) -> None:
+            n = self._exec(cur, "UPDATE runs SET ended_ns = ?, end_reason = ? WHERE id = ?", (ended_ns, reason, run_id)).rowcount
+            if n != 1:
+                raise StorageError(f"run {run_id} はありません")
+
+        self._run(work)
+
+    def close_stale_runs(self, now_ns: int) -> int:
+        def work(cur: Any) -> int:
+            return int(self._exec(cur, "UPDATE runs SET ended_ns = ?, end_reason = 'unclean' WHERE ended_ns IS NULL", (now_ns,)).rowcount)
+
+        return int(self._run(work))
+
+    def runs(self, limit: int = 20) -> list[RunInfo]:
+        def work(cur: Any) -> list[RunInfo]:
+            rows = self._exec(cur, "SELECT id, started_ns, ended_ns, end_reason, iface, meta FROM runs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            return [RunInfo(int(i), int(s), None if e is None else int(e), str(r), str(f), json.loads(m)) for i, s, e, r, f, m in rows]
+
+        return list(self._run(work, write=False))
+
+    # ---------------------------------------------------------------- 書き込み
+    def insert_flows(self, run_id: int, records: Sequence[FlowRecord]) -> int:
+        if not records:
+            return 0
+        rows = [_flow_row(run_id, r) for r in records]
+
+        def work(cur: Any) -> int:
+            sql = self._dialect.convert(_FLOW_INSERT)
+            n = 0
+            for row in rows:  # 1 件ずつ: 行ごとの「新規 / 重複」を、ドライバの違いに依らず正確に数える
+                cur.execute(sql, row)
+                n += max(cur.rowcount, 0)
+            return n
+
+        return int(self._run(work))
+
+    def add_traffic(self, rows: Sequence[TrafficRow]) -> int:
+        if not rows:
+            return 0
+        data = [(r.start_s, *r.counters) for r in rows]
+
+        def work(cur: Any) -> int:
+            cur.executemany(self._dialect.convert(_TRAFFIC_UPSERT), data)
+            return len(data)
+
+        return int(self._run(work))
+
+    def insert_events(self, run_id: int, events: Sequence[HealthEvent]) -> int:
+        if not events:
+            return 0
+        data = [(run_id, e.ts_ns, int(e.level), e.code, e.message) for e in events]
+
+        def work(cur: Any) -> int:
+            cur.executemany(self._dialect.convert("INSERT INTO health_events (run_id, ts_ns, level, code, message) VALUES (?, ?, ?, ?, ?)"), data)
+            return len(data)
+
+        return int(self._run(work))
+
+    def insert_alerts(self, run_id: int, alerts: Sequence[Alert]) -> int:
+        if not alerts:
+            return 0
+        data = [(run_id, a.ts_ns, a.detector, a.kind, int(a.severity), a.src, a.dst, a.message, dump_details(a.details)) for a in alerts]
+
+        def work(cur: Any) -> int:
+            cur.executemany(self._dialect.convert("INSERT INTO alerts (run_id, ts_ns, detector, kind, severity, src, dst, message, details) "
+                                                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"), data)
+            return len(data)
+
+        return int(self._run(work))
+
+    # ---------------------------------------------------------------- 対応(Step 14)
+    def insert_action(self, rec: ActionRecord) -> int:
+        def work(cur: Any) -> int:
+            row = self._exec(cur, "INSERT INTO response_actions (created_ns, updated_ns, status, direction, addr, ttl_s, expires_ns, source, detector, "
+                                  "kind, severity, alert_ts_ns, reason, actor, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                             (rec.created_ns, rec.updated_ns, rec.status, rec.direction, rec.addr, rec.ttl_s, rec.expires_ns, rec.source,
+                              rec.detector, rec.kind, rec.severity, rec.alert_ts_ns, rec.reason, rec.actor, rec.error)).fetchone()
+            return int(row[0])
+
+        return int(self._run(work))
+
+    def get_action(self, action_id: int) -> ActionRecord | None:
+        def work(cur: Any) -> ActionRecord | None:
+            row = self._exec(cur, f"SELECT {_ACTION_SELECT} FROM response_actions WHERE id = ?", (action_id,)).fetchone()
+            return None if row is None else _action_from_row(row)
+
+        return self._run(work, write=False)  # type: ignore[no-any-return]
+
+    def query_actions(self, statuses: Sequence[str] | None = None, limit: int = 100, *, since_ns: int = 0,
+                      addr: str | None = None) -> list[ActionRecord]:
+        where, params = ["created_ns >= ?"], [since_ns]
+        if statuses is not None:
+            if not statuses:
+                return []
+            where.append("status IN (" + ", ".join("?" * len(statuses)) + ")")
+            params += list(statuses)
+        if addr is not None:
+            where.append("addr = ?")
+            params.append(str(ipaddress.ip_address(addr)))
+        sql = f"SELECT {_ACTION_SELECT} FROM response_actions WHERE " + " AND ".join(where) + " ORDER BY created_ns DESC, id DESC LIMIT ?"
+        params.append(limit)
+
+        def work(cur: Any) -> list[ActionRecord]:
+            return [_action_from_row(r) for r in self._exec(cur, sql, params).fetchall()]
+
+        return list(self._run(work, write=False))
+
+    def update_action(self, action_id: int, from_statuses: Sequence[str], status: str, now_ns: int, **fields: object) -> bool:
+        check_update_fields(status, fields)
+        from_statuses = legal_from(from_statuses, status)  # 不正な遷移は、行を見る前に(呼び出しの誤りとして)拒否する
+        if not from_statuses:
+            return False
+        names = [n for n in UPDATABLE_FIELDS if n in fields]  # 固定の列名だけを SQL に入れる(値はすべてプレースホルダ)
+        sets = ", ".join(["status = ?", "updated_ns = ?", *[f"{n} = ?" for n in names]])
+        sql = (f"UPDATE response_actions SET {sets} WHERE id = ? AND status IN (" + ", ".join("?" * len(from_statuses)) + ")")
+        params = [status, now_ns, *[fields[n] for n in names], action_id, *from_statuses]
+
+        def work(cur: Any) -> bool:
+            return int(self._exec(cur, sql, params).rowcount) == 1
+
+        return bool(self._run(work))
+
+    def add_audit(self, entry: AuditEntry) -> int:
+        def work(cur: Any) -> int:
+            row = self._exec(cur, "INSERT INTO response_audit (ts_ns, action_id, event, actor, detail) VALUES (?, ?, ?, ?, ?) RETURNING id",
+                             (entry.ts_ns, entry.action_id, entry.event, entry.actor, dump_details(entry.detail))).fetchone()
+            return int(row[0])
+
+        return int(self._run(work))
+
+    def query_audit(self, since_ns: int = 0, limit: int = 100, *, action_id: int | None = None) -> list[AuditEntry]:
+        where, params = ["ts_ns >= ?"], [since_ns]
+        if action_id is not None:
+            where.append("action_id = ?")
+            params.append(action_id)
+        sql = ("SELECT id, ts_ns, action_id, event, actor, detail FROM response_audit WHERE " + " AND ".join(where)
+               + " ORDER BY ts_ns DESC, id DESC LIMIT ?")
+        params.append(limit)
+
+        def work(cur: Any) -> list[AuditEntry]:
+            return [AuditEntry(int(t), str(e), int(a), str(ac), json.loads(d), int(i))
+                    for i, t, a, e, ac, d in self._exec(cur, sql, params).fetchall()]
+
+        return list(self._run(work, write=False))
+
+    # ---------------------------------------------------------------- 読み出し
+    def query_flows(self, query: FlowQuery) -> list[FlowRecord]:
+        where: list[str] = []
+        params: list[Any] = []
+        if query.run_id is not None:
+            where.append("run_id = ?")
+            params.append(query.run_id)
+        if query.since_ns is not None:
+            where.append("end_ns >= ?")
+            params.append(query.since_ns)
+        if query.until_ns is not None:
+            where.append("end_ns < ?")
+            params.append(query.until_ns)
+        if query.addr is not None:
+            try:
+                packed = ipaddress.ip_address(query.addr).packed
+            except ValueError as exc:
+                raise ValueError(f"IP アドレスとして読めません: {query.addr!r}") from exc
+            where.append("(client_addr = ? OR server_addr = ?)")
+            params += [packed, packed]
+        if query.port is not None:
+            where.append("(client_port = ? OR server_port = ?)")
+            params += [query.port, query.port]
+        if query.proto is not None:
+            where.append("proto = ?")
+            params.append(query.proto)
+        sql = f"SELECT {_FLOW_SELECT} FROM flows" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY end_ns DESC, id DESC LIMIT ?"
+        params.append(query.limit)
+
+        def work(cur: Any) -> list[FlowRecord]:
+            return [_flow_from_row(r) for r in self._exec(cur, sql, params).fetchall()]
+
+        return list(self._run(work, write=False))
+
+    def query_traffic(self, since_s: int, until_s: int) -> list[TrafficPoint]:
+        def work(cur: Any) -> list[TrafficPoint]:
+            rows = self._exec(cur, f"SELECT start_s, {_COUNTER_LIST} FROM traffic_minutes WHERE start_s >= ? AND start_s < ? ORDER BY start_s",
+                              (since_s, until_s)).fetchall()
+            return [TrafficPoint(int(r[0]) * _NS, 60, Counters(*(int(v) for v in r[1:]))) for r in rows]
+
+        return list(self._run(work, write=False))
+
+    def query_events(self, since_ns: int = 0, limit: int = 100) -> list[HealthEvent]:
+        def work(cur: Any) -> list[HealthEvent]:
+            rows = self._exec(cur, "SELECT ts_ns, level, code, message, run_id FROM health_events WHERE ts_ns >= ? ORDER BY ts_ns DESC, id DESC LIMIT ?",
+                              (since_ns, limit)).fetchall()
+            return [HealthEvent(int(t), int(lv), str(c), str(m), int(r)) for t, lv, c, m, r in rows]
+
+        return list(self._run(work, write=False))
+
+    def query_alerts(self, since_ns: int = 0, limit: int = 100, *, detector: str | None = None, min_severity: int = 0,
+                     addr: str | None = None) -> list[Alert]:
+        where, params = ["ts_ns >= ?", "severity >= ?"], [since_ns, min_severity]
+        if detector is not None:
+            where.append("detector = ?")
+            params.append(detector)
+        if addr is not None:
+            text = str(ipaddress.ip_address(addr))
+            where.append("(src = ? OR dst = ?)")
+            params += [text, text]
+        sql = ("SELECT ts_ns, detector, kind, severity, src, dst, message, details, run_id FROM alerts WHERE " + " AND ".join(where)
+               + " ORDER BY ts_ns DESC, id DESC LIMIT ?")
+        params.append(limit)
+
+        def work(cur: Any) -> list[Alert]:
+            return [Alert(int(t), str(d), str(k), Severity(int(sv)), str(s), str(ds), str(m), json.loads(js), int(r))
+                    for t, d, k, sv, s, ds, m, js, r in self._exec(cur, sql, params).fetchall()]
+
+        return list(self._run(work, write=False))
+
+    # ---------------------------------------------------------------- 保存期間
+    def purge_batch(self, kind: str, cutoff_ns: int, limit: int) -> int:
+        if kind not in PURGE_KINDS:
+            raise ValueError(f"kind は {PURGE_KINDS} のいずれか: {kind!r}")
+        if limit < 1:
+            raise ValueError("limit は 1 以上")
+        if kind == "flows":
+            sql, params = ("DELETE FROM flows WHERE id IN (SELECT id FROM flows WHERE end_ns < ? ORDER BY end_ns, id LIMIT ?)", (cutoff_ns, limit))
+        elif kind == "traffic":
+            cutoff_s = -(-cutoff_ns // _NS)  # start_s * 1e9 < cutoff_ns ⇔ start_s < ceil(cutoff_ns / 1e9)
+            sql, params = ("DELETE FROM traffic_minutes WHERE start_s IN (SELECT start_s FROM traffic_minutes WHERE start_s < ? ORDER BY start_s LIMIT ?)", (cutoff_s, limit))
+        elif kind == "events":
+            sql, params = ("DELETE FROM health_events WHERE id IN (SELECT id FROM health_events WHERE ts_ns < ? ORDER BY ts_ns, id LIMIT ?)", (cutoff_ns, limit))
+        elif kind == "alerts":
+            sql, params = ("DELETE FROM alerts WHERE id IN (SELECT id FROM alerts WHERE ts_ns < ? ORDER BY ts_ns, id LIMIT ?)", (cutoff_ns, limit))
+        elif kind == "response":
+            return self._purge_response(cutoff_ns, limit)
+        else:
+            sql, params = ("DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE ended_ns IS NOT NULL AND ended_ns < ? "
+                           "AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.run_id = runs.id) "
+                           "AND NOT EXISTS (SELECT 1 FROM health_events e WHERE e.run_id = runs.id) "
+                           "AND NOT EXISTS (SELECT 1 FROM alerts a WHERE a.run_id = runs.id) ORDER BY id LIMIT ?)", (cutoff_ns, limit))
+
+        def work(cur: Any) -> int:
+            return max(int(self._exec(cur, sql, params).rowcount), 0)
+
+        return int(self._run(work))
+
+    def _purge_response(self, cutoff_ns: int, limit: int) -> int:
+        """監査記録を先に(最大 limit 件)、残りの枠で終わった対応を消す。まだ終わっていない対応は消さない。"""
+        terminal = ", ".join("?" * len(TERMINAL_STATUSES))
+
+        def work(cur: Any) -> int:
+            n = max(int(self._exec(cur, "DELETE FROM response_audit WHERE id IN (SELECT id FROM response_audit WHERE ts_ns < ? ORDER BY ts_ns, id LIMIT ?)",
+                                   (cutoff_ns, limit)).rowcount), 0)
+            if n < limit:
+                n += max(int(self._exec(cur, f"DELETE FROM response_actions WHERE id IN (SELECT id FROM response_actions WHERE updated_ns < ? "
+                                             f"AND status IN ({terminal}) ORDER BY updated_ns, id LIMIT ?)",
+                                        (cutoff_ns, *TERMINAL_STATUSES, limit - n)).rowcount), 0)
+            return n
+
+        return int(self._run(work))
+
+    def counts(self) -> StorageCounts:
+        def work(cur: Any) -> StorageCounts:
+            if not self._table_exists(cur, "schema_migrations"):
+                return StorageCounts()
+
+            def n(table: str) -> int:
+                return int(self._exec(cur, f"SELECT COUNT(*) FROM {table}").fetchone()[0])  # table は固定の名前だけ
+
+            ver = max((v for v, _, _ in self._applied(cur)), default=0)
+            return StorageCounts(n("runs"), n("flows"), n("traffic_minutes"), n("health_events"), ver, n("alerts") if ver >= 2 else 0,
+                                 n("response_actions") if ver >= 3 else 0)
+
+        return self._run(work, write=False)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._drop_connection()
+
+
+def _action_from_row(row: Sequence[Any]) -> ActionRecord:
+    i, c, u, st, di, ad, ttl, ex, so, de, ki, sv, at, re, ac, er = row
+    return ActionRecord(int(i), int(c), int(u), str(st), str(di), str(ad), int(ttl), int(ex), str(so), str(de), str(ki), int(sv), int(at),
+                        str(re), str(ac), str(er))
+
+
+def _flow_row(run_id: int, r: FlowRecord) -> tuple[Any, ...]:
+    return (run_id, r.flow_id, r.segment, r.ip_version, r.proto, r.vlan, r.client_addr, r.client_port, r.server_addr, r.server_port,
+            r.start_ns, r.end_ns, r.c2s_packets, r.c2s_bytes, r.c2s_payload, r.s2c_packets, r.s2c_bytes, r.s2c_payload,
+            r.c2s_tcp_flags, r.s2c_tcp_flags, r.syn_count, r.fin_count, r.rst_count, r.anomalous_packets,
+            int(r.tcp_state), int(r.midstream), int(r.answered), None if r.end_reason is None else int(r.end_reason))
+
+
+def _flow_from_row(row: Sequence[Any]) -> FlowRecord:
+    v = list(row)
+    return FlowRecord(
+        flow_id=int(v[1]), segment=int(v[2]), ip_version=int(v[3]), proto=int(v[4]), vlan=int(v[5]),
+        client_addr=bytes(v[6]), client_port=int(v[7]), server_addr=bytes(v[8]), server_port=int(v[9]),
+        start_ns=int(v[10]), end_ns=int(v[11]), c2s_packets=int(v[12]), c2s_bytes=int(v[13]), c2s_payload=int(v[14]),
+        s2c_packets=int(v[15]), s2c_bytes=int(v[16]), s2c_payload=int(v[17]), c2s_tcp_flags=int(v[18]), s2c_tcp_flags=int(v[19]),
+        syn_count=int(v[20]), fin_count=int(v[21]), rst_count=int(v[22]), anomalous_packets=int(v[23]),
+        tcp_state=TcpState(int(v[24])), midstream=bool(v[25]), answered=bool(v[26]),
+        end_reason=None if v[27] is None else EndReason(int(v[27])))

@@ -1,0 +1,63 @@
+# NetSentinel responder の systemd ユニット(サンプル)。nftables を操作する **唯一の** プロセス(CAP_NET_ADMIN だけを持つ)
+#
+# 配置:  sudo cp deploy/netsentinel-responder.service /etc/systemd/system/
+# 前提:  docs/response.md の「本番: systemd」の手順(ユーザー作成・nft の導入・まず dry_run で試す)を済ませていること
+# 有効化: sudo systemctl daemon-reload && sudo systemctl enable --now netsentinel-responder
+#
+# 既定の [response] mode = "off" のままなら、core はこのプロセスに接続しません(入れても何も起きない)。
+# 守る対象(--protect)に、**自分が SSH / リモートで入ってくる管理端末のアドレス**を足してください。
+# (自分自身・既定ゲートウェイ・DNS サーバーは、responder が自動で守ります。docs/response.md の 3)
+#
+# ※ WSL2 では systemd が無効なことがあります(/etc/wsl.conf の [boot] systemd=true が必要)。また WSL2 のカーネルに
+#    nftables が入っているか(sudo nft list ruleset)を、先に確かめてください(roadmap の T14-0)。
+#    このファイルの文法は `systemd-analyze verify` で確認できますが、実起動(nft の実行を含む)は、この環境では未検証です。
+
+[Unit]
+Description=NetSentinel responder (nftables, CAP_NET_ADMIN only)
+After=network.target
+
+[Service]
+Type=simple
+User=netsentinel-responder
+Group=netsentinel
+# /run/netsentinel-responder を作る。0750: グループ netsentinel(core のユーザーが所属)だけが入れる。ソケットは 0660
+RuntimeDirectory=netsentinel-responder
+RuntimeDirectoryMode=0750
+# --allow-uid: 接続を許す core のユーザー(UID)。--protect: 追加で守るアドレス/ネットワーク(複数回指定できる)
+# --max-ttl / --max-entries / --max-new-per-min: responder 自身が、core の設定とは別に強制する上限(core が乗っ取られても、これは越えられない)
+# ブロックは nftables の set の timeout で消える(responder が止まっても、期限が来れば消える)。表はそのまま残る(止めても遮断は続く)
+ExecStart=/opt/netsentinel/venv/bin/python -m netsentinel.responder \
+    --socket /run/netsentinel-responder/responder.sock --allow-uid 1000 \
+    --protect 192.168.0.0/24 --max-ttl 86400 --max-entries 256 --max-new-per-min 10 --log-level INFO
+Restart=on-failure
+RestartSec=2
+
+# --- 権限: CAP_NET_ADMIN だけ ---
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# --- 封じ込め ---
+# ネットワーク名前空間は、ホストのものを使う(PrivateNetwork は付けない: ホストの nftables を操作するため)
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Unix ソケット(core との通信)と netlink(nft)だけ。TCP/UDP は開けない
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

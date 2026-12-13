@@ -1,0 +1,236 @@
+"""検知を、サービス(`netsentinel run --pcap`)と CLI(`detect pcap` / `detect check-list` / `db alerts` / `db purge`)から通す。"""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+
+import pytest
+from detect_traffic import T0 as DAY0
+from detect_traffic import full_day
+from storage_helpers import NS
+
+from netsentinel.cli import detect as detect_cmd
+from netsentinel.cli import service_cmd
+from netsentinel.config import AppConfig, LoggingSection, StorageSection
+from netsentinel.core.errors import ConfigError
+from netsentinel.detect import BadIpConfig, DetectConfig
+from netsentinel.pcap import PcapNgWriter
+from netsentinel.service import Service
+from netsentinel.storage import SqlRepository, SqliteConnector
+
+EXPECTED = {("port_scan", "vertical"), ("syn_flood", "distributed"), ("dns", "nxdomain_burst"), ("dns", "odd_names"), ("beacon", "tcp"),
+            ("bad_ip", "outbound")}
+
+
+@pytest.fixture(scope="module")
+def files(tmp_path_factory):
+    d = tmp_path_factory.mktemp("det")
+    attack, calm = d / "attack.pcapng", d / "calm.pcapng"
+    for path, atk in ((attack, True), (calm, False)):
+        with PcapNgWriter(path) as w:
+            for f in full_day(attacks=atk):
+                w.write(f)
+    bl = d / "bad.txt"
+    bl.write_text("# list\n203.0.113.250\n")
+    bl.chmod(0o644)
+    return attack, calm, bl
+
+
+def toml(tmp: Path, bl: Path, extra: str = "", db: Path | None = None) -> Path:
+    cfg = f'[logging]\nlevel = "ERROR"\n[detect.bad_ip]\nfiles = ["{bl}"]\n{extra}\n'
+    if db is not None:
+        cfg += f'[storage]\nbackend = "sqlite"\npath = "{db}"\nflush_interval_s = 0.05\n'
+    p = tmp / "ns.toml"
+    p.write_text(cfg)
+    return p
+
+
+def run_detect(argv, env=None):
+    out = io.StringIO()
+    code = detect_cmd.main(argv, env=env or {}, out=out)
+    return code, out.getvalue()
+
+
+# ---------------------------------------------------------------- Service 全体
+def test_service_stores_alerts_in_the_database_and_they_survive_for_the_api(files, tmp_path) -> None:
+    attack, _, bl = files
+    db = tmp_path / "ns.db"
+    cfg = AppConfig(logging=LoggingSection(level="ERROR"), storage=StorageSection(backend="sqlite", path=str(db), flush_interval_s=0.05),
+                    detect=DetectConfig(bad_ip=BadIpConfig(files=(str(bl),))))
+    svc = Service(cfg, pcap=attack, install_signals=False)
+    assert svc.run() == 0
+    repo = SqlRepository(SqliteConnector(db))
+    repo.migrate()
+    got = repo.query_alerts()
+    assert {(a.detector, a.kind) for a in got} == EXPECTED and len(got) == 8
+    assert {a.run_id for a in got} == {repo.runs()[0].run_id}
+    assert repo.counts().alerts == 8 and svc.writer.stats().written_alerts == 8 and svc.writer.stats().lost == 0
+    assert all(a.ts_ns // NS >= DAY0 for a in got)  # 時刻は通信の時刻(いまの時計ではない)
+
+
+def test_store_alerts_false_keeps_the_ring_but_writes_nothing(files, tmp_path) -> None:
+    attack, _, bl = files
+    db = tmp_path / "ns.db"
+    cfg = AppConfig(logging=LoggingSection(level="ERROR"), storage=StorageSection(backend="sqlite", path=str(db), flush_interval_s=0.05, store_alerts=False),
+                    detect=DetectConfig(bad_ip=BadIpConfig(files=(str(bl),))))
+    svc = Service(cfg, pcap=attack, install_signals=False)
+    assert svc.run() == 0
+    repo = SqlRepository(SqliteConnector(db))
+    repo.migrate()
+    assert repo.counts().alerts == 0 and svc.monitor.detect.stats().alerts == 8
+
+
+def test_normal_traffic_through_the_service_stores_no_alert(files, tmp_path) -> None:
+    _, calm, bl = files
+    db = tmp_path / "ns.db"
+    cfg = AppConfig(logging=LoggingSection(level="ERROR"), storage=StorageSection(backend="sqlite", path=str(db), flush_interval_s=0.05))
+    assert Service(cfg, pcap=calm, install_signals=False).run() == 0
+    repo = SqlRepository(SqliteConnector(db))
+    repo.migrate()
+    assert repo.counts().alerts == 0 and repo.counts().flows > 0
+
+
+def test_detection_disabled_service_has_no_engine_and_the_api_context_says_so(files, tmp_path) -> None:
+    attack, _, _ = files
+    svc = Service(AppConfig(logging=LoggingSection(level="ERROR"), detect=DetectConfig(enabled=False)), pcap=attack, install_signals=False)
+    assert svc.run() == 0 and svc.monitor.detect is None
+
+
+def test_a_missing_or_unsafe_blocklist_fails_at_start_with_a_config_error(files, tmp_path) -> None:
+    attack, _, bl = files
+    for bad in (tmp_path / "nope.txt",):
+        cfg = AppConfig(logging=LoggingSection(level="ERROR"), detect=DetectConfig(bad_ip=BadIpConfig(files=(str(bad),))))
+        with pytest.raises(ConfigError):
+            Service(cfg, pcap=attack, install_signals=False).run()
+    open_bl = tmp_path / "open.txt"
+    open_bl.write_text("1.2.3.4\n")
+    open_bl.chmod(0o666)
+    with pytest.raises(ConfigError):
+        Service(AppConfig(logging=LoggingSection(level="ERROR"), detect=DetectConfig(bad_ip=BadIpConfig(files=(str(open_bl),)))),
+                pcap=attack, install_signals=False).run()
+
+
+# ---------------------------------------------------------------- detect pcap
+def test_detect_pcap_text_lists_every_attack_and_the_summary(files, tmp_path) -> None:
+    attack, _, bl = files
+    code, out = run_detect(["pcap", str(attack), "-c", str(toml(tmp_path, bl))])
+    assert code == 0
+    for needle in ("port_scan/vertical", "syn_flood/distributed", "dns/nxdomain_burst", "dns/odd_names", "beacon/tcp", "bad_ip/outbound"):
+        assert needle in out, needle
+    assert "アラート 8 件" in out and "停止した検知器 なし" in out
+    lines = [ln for ln in out.splitlines() if ln[:4].isdigit()]  # 先頭が日付の行 = アラート
+    assert len(lines) == 8 and lines == sorted(lines, key=lambda s: s[:19])  # 時刻順
+
+
+def test_detect_pcap_json_is_one_valid_object_per_line(files, tmp_path) -> None:
+    attack, _, bl = files
+    code, out = run_detect(["pcap", str(attack), "-c", str(toml(tmp_path, bl)), "--json"])
+    rows = [json.loads(ln) for ln in out.splitlines()]
+    assert code == 0 and len(rows) == 8 and {(r["detector"], r["kind"]) for r in rows} == EXPECTED
+    assert [r["ts_ns"] for r in rows] == sorted(r["ts_ns"] for r in rows)
+    assert all(r["severity_name"] in ("LOW", "MEDIUM", "HIGH") for r in rows)
+
+
+def test_detect_pcap_on_normal_traffic_finds_nothing(files, tmp_path) -> None:
+    _, calm, bl = files
+    code, out = run_detect(["pcap", str(calm), "-c", str(toml(tmp_path, bl))])
+    assert code == 0 and "アラート 0 件" in out
+
+
+def test_detect_pcap_uses_the_config_thresholds_and_allowlist(files, tmp_path) -> None:
+    attack, _, bl = files
+    cfg = toml(tmp_path, bl, '[detect]\nallowlist = ["203.0.113.9", "10.0.0.17"]\n[detect.dns]\nenabled = false')
+    code, out = run_detect(["pcap", str(attack), "-c", str(cfg), "--json"])
+    assert {json.loads(ln)["detector"] for ln in out.splitlines()} == {"syn_flood", "bad_ip"} and code == 0
+    cfg = toml(tmp_path, bl, "[detect.port_scan]\nmin_ports = 500\n")
+    code, out = run_detect(["pcap", str(attack), "-c", str(cfg), "--json"])
+    assert "port_scan" not in out  # しきい値を上げると、出なくなる(調整の確認)
+
+
+def test_detect_pcap_errors(files, tmp_path) -> None:
+    attack, _, bl = files
+    assert run_detect(["pcap", str(tmp_path / "none.pcap")])[0] == 2
+    off = tmp_path / "off.toml"
+    off.write_text("[detect]\nenabled = false\n")
+    assert run_detect(["pcap", str(attack), "-c", str(off)])[0] == 78
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[detect.port_scan]\nmin_port = 1\n")
+    assert run_detect(["pcap", str(attack), "-c", str(bad)])[0] == 78
+
+
+def test_netsentinel_dispatches_detect(files, tmp_path, capsys) -> None:
+    from netsentinel.cli import netsentinel as entry
+
+    attack, _, bl = files
+    assert entry.main(["detect", "pcap", str(attack), "-c", str(toml(tmp_path, bl))]) == 0
+    assert "port_scan/vertical" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- detect check-list
+def test_check_list_reports_entries_and_skipped_lines(tmp_path) -> None:
+    f = tmp_path / "l.txt"
+    f.write_text("# c\n1.2.3.4\n10.0.0.0/8 ; x\nnot an ip\n2001:db8::/32\n\n\x1b[31mevil\n")
+    f.chmod(0o644)
+    code, out = run_detect(["check-list", str(f)])
+    assert code == 0 and "3 件" in out and "読めなかった行 2" in out and "\x1b" not in out
+
+
+def test_check_list_rejects_garbage_missing_and_unsafe_files(tmp_path) -> None:
+    g = tmp_path / "g.txt"
+    g.write_text("hello\nworld\n")
+    g.chmod(0o644)
+    assert run_detect(["check-list", str(g)])[0] == 78
+    assert run_detect(["check-list", str(tmp_path / "none")])[0] == 78
+    w = tmp_path / "w.txt"
+    w.write_text("1.2.3.4\n")
+    w.chmod(0o666)
+    assert run_detect(["check-list", str(w)])[0] == 78
+    link = tmp_path / "link.txt"
+    link.symlink_to(g)
+    assert run_detect(["check-list", str(link)])[0] == 78
+
+
+# ---------------------------------------------------------------- db alerts / purge / status
+@pytest.fixture
+def stored(files, tmp_path):
+    attack, _, bl = files
+    db = tmp_path / "ns.db"
+    cfg = toml(tmp_path, bl, db=db)
+    assert service_cmd.run_main(["-c", str(cfg), "--pcap", str(attack)], env={}) == 0
+    return cfg, db
+
+
+def run_db(argv, cfg, now_ns):
+    out = io.StringIO()
+    code = service_cmd.db_main([argv[0], "-c", str(cfg), *argv[1:]], env={}, out=out, clock_ns=lambda: now_ns)
+    return code, out.getvalue()
+
+
+NOW = (DAY0 + 3600) * NS
+
+
+def test_db_alerts_text_json_and_filters(stored) -> None:
+    cfg, _ = stored
+    code, out = run_db(["alerts", "--since", "2d"], cfg, NOW)
+    assert code == 0 and len(out.splitlines()) == 8 and "beacon/tcp" in out
+    code, out = run_db(["alerts", "--since", "2d", "--json", "--detector", "dns"], cfg, NOW)
+    assert {json.loads(ln)["kind"] for ln in out.splitlines()} == {"nxdomain_burst", "odd_names"}
+    code, out = run_db(["alerts", "--since", "2d", "--json", "--min-severity", "3"], cfg, NOW)
+    assert all(json.loads(ln)["severity"] == 3 for ln in out.splitlines()) and out
+    code, out = run_db(["alerts", "--since", "2d", "--json", "--addr", "10.0.0.17"], cfg, NOW)
+    assert [json.loads(ln)["detector"] for ln in out.splitlines()] == ["beacon"]
+    code, out = run_db(["alerts", "--since", "1m"], cfg, NOW + 100_000 * NS)
+    assert code == 0 and out.strip() == ""
+
+
+def test_db_status_shows_the_alert_count_and_purge_removes_old_alerts(stored) -> None:
+    cfg, _ = stored
+    code, out = run_db(["status"], cfg, NOW)
+    assert code == 0 and "アラート: 8" in out
+    far = NOW + 400 * 86_400 * NS
+    code, out = run_db(["purge", "--alerts-days", "365"], cfg, far)
+    assert code == 0
+    assert "アラート: 0" in run_db(["status"], cfg, far)[1]
+    assert run_db(["alerts", "--since", "800d"], cfg, far)[1].strip() == ""

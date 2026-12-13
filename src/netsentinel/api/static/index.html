@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>NetSentinel</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">本文へ</a>
+  <header class="top" id="top">
+    <h1 class="brand">NetSentinel</h1>
+    <nav class="tabs" id="tabs" aria-label="画面" hidden>
+      <a href="#live" data-tab="live">概要</a>
+      <a href="#alerts" data-tab="alerts">アラート</a>
+      <a href="#response" data-tab="response">対応</a>
+      <a href="#history" data-tab="history">履歴</a>
+      <a href="#flows" data-tab="flows">フロー検索</a>
+    </nav>
+    <div class="top-right">
+      <span class="conn" id="conn" role="status" aria-live="polite" hidden></span>
+      <button type="button" class="btn ghost" id="theme" aria-label="表示の色(自動 / ライト / ダーク)を切り替える">色</button>
+      <button type="button" class="btn ghost" id="logout" hidden>ログアウト</button>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section id="login" class="card login" hidden aria-labelledby="login-h">
+      <h2 id="login-h">トークンを入力してください</h2>
+      <p class="muted">API のトークン(<code>netsentinel api token</code> で作ったもの)を貼り付けます。
+        このブラウザのこのタブにだけ保存され(タブを閉じると消えます)、ページや URL には埋め込まれません。</p>
+      <form id="login-form" autocomplete="off">
+        <label for="token">トークン</label>
+        <input id="token" name="token" type="password" spellcheck="false" autocapitalize="off" autocomplete="off" required minlength="1">
+        <button type="submit" class="btn primary">接続</button>
+      </form>
+      <p class="error" id="login-error" role="alert" hidden></p>
+    </section>
+
+    <section id="view-live" class="view" hidden aria-label="概要"></section>
+    <section id="view-alerts" class="view" hidden aria-label="アラート"></section>
+    <section id="view-response" class="view" hidden aria-label="対応"></section>
+    <section id="view-history" class="view" hidden aria-label="履歴"></section>
+    <section id="view-flows" class="view" hidden aria-label="フロー検索"></section>
+  </main>
+
+  <noscript><p class="card">この画面には JavaScript が必要です。</p></noscript>
+</body>
+</html>
