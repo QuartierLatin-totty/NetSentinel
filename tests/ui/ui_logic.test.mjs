@@ -6,6 +6,7 @@ const base = new URL("../../src/netsentinel/api/static/", import.meta.url);
 const util = await import(new URL("util.js", base));
 const { LiveSocket, ApiClient, ApiError, tokenStore } = await import(new URL("client.js", base));
 const { trafficToSeries } = await import(new URL("history.js", base));
+const alertsView = await import(new URL("alerts.js", base));
 
 test("safeText: 制御文字・双方向制御・行区切りを見える形にし、長いものは切る", () => {
   assert.equal(util.safeText("abc"), "abc");
@@ -265,4 +266,21 @@ test("tokenStore: sessionStorage が使えなくてもメモリで動く", () =>
   assert.equal([...store.values()][0], "t2");
   tokenStore.clear();
   assert.equal(store.size, 0);
+});
+
+test("evidenceText: 観測値・基準値・単位・窓・確信度・対象を 1 行にする。無いものは出さない。敵対的な文字列は見える形にする", () => {
+  const a = { confidence: 3, subject: "example.com", details: { observed: 120, threshold: 50, unit: "SYN/秒", window_s: 10, features: { x: 1 } } };
+  assert.equal(alertsView.evidenceText(a), "確信度 高 ・ 対象 example.com ・ 観測 120 SYN/秒 / 基準 50 SYN/秒 ・ 10 秒の間");
+  assert.equal(alertsView.evidenceText({ confidence: 1, details: { observed: 3 } }), "確信度 低 ・ 観測 3");
+  assert.equal(alertsView.evidenceText({ details: {} }), "");
+  assert.equal(alertsView.evidenceText({ confidence: 9, details: null }), "");
+  assert.equal(alertsView.evidenceText(null), "");
+  const bad = alertsView.evidenceText({ confidence: 2, subject: "a\u202eb\n" + "x".repeat(200), details: { observed: "\u001b[31m", threshold: { a: 1 }, unit: "\u0000" } });
+  assert.ok(!/[\u0000-\u001f\u202e]/.test(bad));
+  assert.ok(bad.includes("\\u{202e}") && bad.includes("…"));
+});
+
+test("detailsText: 標準の根拠は省き、検知器固有のキーだけを出す", () => {
+  assert.equal(alertsView.detailsText({ observed: 5, threshold: 3, unit: "回", window_s: 10, features: {}, baseline: 1, sample: ["a"], ports: [1, 2], n: 7 }), "ports=1, 2 / n=7");
+  assert.equal(alertsView.detailsText(null), "");
 });

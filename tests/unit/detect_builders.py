@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+from dataclasses import replace
 
 from flow_builders import ACK, FIN, NS, RST, SYN, pkt
 
@@ -93,5 +94,12 @@ def engine_with(det_factory, cfg: DetectConfig | None = None, **kw) -> tuple[Det
     eng._key_dst[det.name] = det.key_by_dst  # noqa: SLF001
     eng._pkt = [d for d in eng._dets if d.wants_packets]  # noqa: SLF001
     eng._flow = [d for d in eng._dets if d.wants_flows]  # noqa: SLF001
+    eng._evt = [d for d in eng._dets if d.wants_events]  # noqa: SLF001
     holder.append(det)
     return eng, sink
+
+
+def cut(pair: tuple[RawFrame, PacketSummary], snaplen: int) -> tuple[RawFrame, PacketSummary]:
+    """キャプチャの切り詰め(snaplen)を再現する: フレームの先頭 snaplen バイトだけを残す(wire_len と要約は元のまま)。"""
+    frame, s = pair
+    return replace(frame, data=frame.data[:snaplen], cap_len=min(frame.cap_len, snaplen)), s

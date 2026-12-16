@@ -26,7 +26,7 @@ def test_migration_records_checksum_and_name(tmp_path) -> None:
     r.migrate()
     row = raw(tmp_path / "t.db").execute("SELECT version, name, checksum FROM schema_migrations").fetchall()
     assert row == [(1, "initial", MIGRATIONS[0].checksum(SQLITE)), (2, "alerts", MIGRATIONS[1].checksum(SQLITE)),
-                   (3, "response", MIGRATIONS[2].checksum(SQLITE))]
+                   (3, "response", MIGRATIONS[2].checksum(SQLITE)), (4, "alert_evidence", MIGRATIONS[3].checksum(SQLITE))]
     assert len(row[0][2]) == 64
 
 
@@ -42,23 +42,23 @@ def test_newer_schema_is_refused_and_left_untouched(tmp_path) -> None:
     r = make_repo("sqlite", tmp_path)
     r.migrate()
     c = raw(tmp_path / "t.db")
-    c.execute("INSERT INTO schema_migrations VALUES (4, 'from_the_future', 'x', 0)")
+    c.execute("INSERT INTO schema_migrations VALUES (5, 'from_the_future', 'x', 0)")
     before = c.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
     with pytest.raises(StorageError, match="新しい"):
         SqlRepository(SqliteConnector(tmp_path / "t.db")).migrate()
     assert c.execute("SELECT COUNT(*) FROM sqlite_master").fetchone() == before
-    assert c.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (4,)
+    assert c.execute("SELECT COUNT(*) FROM schema_migrations").fetchone() == (5,)
 
 
 def test_missing_middle_migration_is_refused(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr("netsentinel.storage.sql.LATEST_VERSION", 5)
-    fake = Migration(4, "fourth", lambda d: ["CREATE TABLE extra (x INTEGER)"])
-    fake3 = Migration(5, "fifth", lambda d: ["CREATE TABLE extra3 (x INTEGER)"])
+    monkeypatch.setattr("netsentinel.storage.sql.LATEST_VERSION", 6)
+    fake = Migration(5, "fifth", lambda d: ["CREATE TABLE extra (x INTEGER)"])
+    fake3 = Migration(6, "sixth", lambda d: ["CREATE TABLE extra3 (x INTEGER)"])
     monkeypatch.setattr("netsentinel.storage.sql.MIGRATIONS", (*MIGRATIONS, fake, fake3))
     r = SqlRepository(SqliteConnector(tmp_path / "g.db"))
-    assert r.migrate() == [1, 2, 3, 4, 5]
+    assert r.migrate() == [1, 2, 3, 4, 5, 6]
     c = raw(tmp_path / "g.db")
-    c.execute("DELETE FROM schema_migrations WHERE version = 4")
+    c.execute("DELETE FROM schema_migrations WHERE version = 5")
     with pytest.raises(StorageError, match="欠け"):
         SqlRepository(SqliteConnector(tmp_path / "g.db")).migrate()
 
@@ -67,20 +67,20 @@ def test_upgrade_applies_only_new_migrations_atomically(tmp_path, monkeypatch) -
     r = make_repo("sqlite", tmp_path)
     r.migrate()
     r.insert_events(r.start_run(1), [HealthEvent(1, 1, "c", "m")])
-    good = Migration(4, "add_col", lambda d: ["ALTER TABLE health_events ADD COLUMN extra TEXT"])
-    monkeypatch.setattr("netsentinel.storage.sql.LATEST_VERSION", 4)
+    good = Migration(5, "add_col", lambda d: ["ALTER TABLE health_events ADD COLUMN extra TEXT"])
+    monkeypatch.setattr("netsentinel.storage.sql.LATEST_VERSION", 5)
     monkeypatch.setattr("netsentinel.storage.sql.MIGRATIONS", (*MIGRATIONS, good))
     r2 = SqlRepository(SqliteConnector(tmp_path / "t.db"))
-    assert r2.migrate() == [4] and r2.schema_version() == 4 and r2.counts().events == 1  # データは残る
+    assert r2.migrate() == [5] and r2.schema_version() == 5 and r2.counts().events == 1  # データは残る
     # 途中で失敗する migration: 1 文目の変更も残らない
-    bad = Migration(5, "bad", lambda d: ["CREATE TABLE half_done (x INTEGER)", "THIS IS NOT SQL"])
-    monkeypatch.setattr("netsentinel.storage.sql.LATEST_VERSION", 5)
+    bad = Migration(6, "bad", lambda d: ["CREATE TABLE half_done (x INTEGER)", "THIS IS NOT SQL"])
+    monkeypatch.setattr("netsentinel.storage.sql.LATEST_VERSION", 6)
     monkeypatch.setattr("netsentinel.storage.sql.MIGRATIONS", (*MIGRATIONS, good, bad))
     with pytest.raises(StorageError):
         SqlRepository(SqliteConnector(tmp_path / "t.db")).migrate()
     c = raw(tmp_path / "t.db")
     assert c.execute("SELECT name FROM sqlite_master WHERE name = 'half_done'").fetchone() is None
-    assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (4,)
+    assert c.execute("SELECT MAX(version) FROM schema_migrations").fetchone() == (5,)
 
 
 def test_migration_checksums_are_stable_and_dialect_specific() -> None:

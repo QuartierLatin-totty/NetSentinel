@@ -433,3 +433,12 @@ def test_live_uses_flow_stats_health_sections_of_the_config(pcap: Path, tmp_path
     assert json.loads(out.strip().splitlines()[-1])["flows"]["evicted"] == 0  # 設定なしなら、既定の上限(十分大きい)
     code, _, err = run_cli(["--pcap", str(pcap), "--json", "-c", str(tmp_path / "missing.toml")], capsys)
     assert code == 1 and "Traceback" not in err
+
+
+def test_live_asks_for_a_2048_byte_capture_by_default_but_pcaptool_record_keeps_the_agent_default() -> None:
+    """監視(live / run)は 2048(長い DNS 名・TLS を読める)。pcaptool record は、ヘッダ中心の記録のまま(agent の既定 = 256)。"""
+    from netsentinel.cli import pcaptool
+
+    assert live.build_parser().parse_args(["-i", "eth0"]).snaplen == 2048
+    assert live.build_parser().parse_args(["-i", "eth0", "--snaplen", "128"]).snaplen == 128
+    assert pcaptool.build_parser().parse_args(["record", "-o", "x.pcap", "-i", "eth0"]).snaplen is None

@@ -3,6 +3,9 @@
 import { clear, el, fmtCount, fmtDateTime, safeText } from "./util.js";
 
 const SEVERITY = { 1: "低", 2: "中", 3: "高" };
+const CONFIDENCE = { 1: "低", 2: "中", 3: "高" };
+// details のうち、標準の根拠(evidenceText が文にするもの)。「キー=値」の行からは外して、二重に出さない。
+const STANDARD_EVIDENCE = new Set(["observed", "threshold", "unit", "window_s", "features", "baseline", "sample"]);
 const DETECTORS = { port_scan: "ポートスキャン", syn_flood: "SYN flood", dns: "DNS の異常", beacon: "ビーコニング", bad_ip: "悪性 IP" };
 const RANGES = [["1h", 3600, "1 時間"], ["24h", 86400, "24 時間"], ["7d", 7 * 86400, "7 日"], ["30d", 30 * 86400, "30 日"]];
 const MIN_SEV = [[0, "すべて"], [2, "中以上"], [3, "高のみ"]];
@@ -11,11 +14,26 @@ export function detectorName(key) {
   return DETECTORS[key] || safeText(key, 24);
 }
 
-/** 根拠(details)を「キー=値」の短い 1 行にする(長い値・入れ子は切る)。 */
+/** 標準の根拠(観測値・基準値・単位・窓・確信度・対象)を 1 行の文にする。無ければ ""。値はすべて文字列にして safeText を通す(呼び出し側は textContent で出す)。 */
+export function evidenceText(a) {
+  const d = a && typeof a.details === "object" && a.details !== null ? a.details : {};
+  const parts = [];
+  const conf = CONFIDENCE[a && a.confidence];
+  if (conf) parts.push(`確信度 ${conf}`);
+  if (a && a.subject) parts.push(`対象 ${safeText(a.subject, 80)}`);
+  const unit = d.unit === undefined ? "" : ` ${safeText(d.unit, 16)}`;
+  if (d.observed !== undefined && d.threshold !== undefined) parts.push(`観測 ${safeText(d.observed, 24)}${unit} / 基準 ${safeText(d.threshold, 24)}${unit}`);
+  else if (d.observed !== undefined) parts.push(`観測 ${safeText(d.observed, 24)}${unit}`);
+  if (d.window_s !== undefined) parts.push(`${safeText(d.window_s, 12)} 秒の間`);
+  return parts.join(" ・ ");
+}
+
+/** 根拠(details)を「キー=値」の短い 1 行にする(長い値・入れ子は切る)。標準の根拠は evidenceText で出すので、ここでは省く。 */
 export function detailsText(details) {
   if (!details || typeof details !== "object") return "";
   const parts = [];
   for (const [k, v] of Object.entries(details)) {
+    if (STANDARD_EVIDENCE.has(k)) continue;
     const text = Array.isArray(v) ? v.map((x) => safeText(x, 40)).join(", ") : typeof v === "object" && v !== null ? "…" : safeText(v, 60);
     parts.push(`${safeText(k, 24)}=${text}`);
     if (parts.length >= 8) break;
@@ -36,7 +54,8 @@ export function drawAlerts(host, alerts, empty) {
       el("td", { text: `${detectorName(a.detector)}${a.kind ? ` / ${safeText(a.kind, 24)}` : ""}` }),
       el("td", { class: "mono", text: safeText(a.src || "–", 60) }),
       el("td", { class: "mono", text: safeText(a.dst || "–", 60) }),
-      el("td", { class: "wrap" }, el("div", { text: safeText(a.message, 300) }), el("div", { class: "muted small", text: detailsText(a.details) })))))));
+      el("td", { class: "wrap" }, el("div", { text: safeText(a.message, 300) }), el("div", { class: "small", "data-role": "evidence", text: evidenceText(a) }),
+        el("div", { class: "muted small", text: detailsText(a.details) })))))));
 }
 
 export function createAlerts(host, api) {

@@ -27,6 +27,7 @@ from netsentinel.core.models import (
     ActionRecord,
     Alert,
     AuditEntry,
+    Confidence,
     Counters,
     EndReason,
     FlowQuery,
@@ -348,11 +349,12 @@ class SqlRepository:
     def insert_alerts(self, run_id: int, alerts: Sequence[Alert]) -> int:
         if not alerts:
             return 0
-        data = [(run_id, a.ts_ns, a.detector, a.kind, int(a.severity), a.src, a.dst, a.message, dump_details(a.details)) for a in alerts]
+        data = [(run_id, a.ts_ns, a.detector, a.kind, int(a.severity), a.src, a.dst, a.message, dump_details(a.details), int(a.confidence), a.subject)
+                for a in alerts]
 
         def work(cur: Any) -> int:
-            cur.executemany(self._dialect.convert("INSERT INTO alerts (run_id, ts_ns, detector, kind, severity, src, dst, message, details) "
-                                                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"), data)
+            cur.executemany(self._dialect.convert("INSERT INTO alerts (run_id, ts_ns, detector, kind, severity, src, dst, message, details, confidence, subject) "
+                                                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"), data)
             return len(data)
 
         return int(self._run(work))
@@ -492,13 +494,13 @@ class SqlRepository:
             text = str(ipaddress.ip_address(addr))
             where.append("(src = ? OR dst = ?)")
             params += [text, text]
-        sql = ("SELECT ts_ns, detector, kind, severity, src, dst, message, details, run_id FROM alerts WHERE " + " AND ".join(where)
+        sql = ("SELECT ts_ns, detector, kind, severity, src, dst, message, details, run_id, confidence, subject FROM alerts WHERE " + " AND ".join(where)
                + " ORDER BY ts_ns DESC, id DESC LIMIT ?")
         params.append(limit)
 
         def work(cur: Any) -> list[Alert]:
-            return [Alert(int(t), str(d), str(k), Severity(int(sv)), str(s), str(ds), str(m), json.loads(js), int(r))
-                    for t, d, k, sv, s, ds, m, js, r in self._exec(cur, sql, params).fetchall()]
+            return [Alert(int(t), str(d), str(k), Severity(int(sv)), str(s), str(ds), str(m), json.loads(js), int(r), Confidence(int(cf)), str(sj))
+                    for t, d, k, sv, s, ds, m, js, r, cf, sj in self._exec(cur, sql, params).fetchall()]
 
         return list(self._run(work, write=False))
 

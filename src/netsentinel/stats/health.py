@@ -40,6 +40,7 @@ class HealthSample:
     storage_enabled: bool = False  # DB への保存を使っている
     storage_down: bool = False  # 保存が失敗していて、再試行を待っている
     storage_lost: int = 0  # 保存されずに失われた行の累計(キュー溢れ・拒否・終了時)
+    blind_inputs: int = 0  # 検知器が、キャプチャの切り詰め(snaplen)で読めなかった入力の累計
 
     @property
     def total_drops(self) -> int:
@@ -77,6 +78,7 @@ class HealthMonitor:
         d_late = sample.late_dropped - base.late_dropped
         d_reconnects = sample.reconnects - base.reconnects
         d_storage_lost = sample.storage_lost - base.storage_lost
+        d_blind = sample.blind_inputs - base.blind_inputs
         ratio = d_drops / (d_drops + d_frames) if d_drops + d_frames > 0 else 0.0
 
         issues: list[HealthIssue] = []
@@ -109,6 +111,10 @@ class HealthMonitor:
             issues.append(HealthIssue(W, "storage_down", "DB に保存できていません(再試行中)。画面の統計は影響を受けませんが、記録が溜まり続けると失われます"))
         if d_storage_lost > 0:
             issues.append(HealthIssue(W, "storage_lost", f"直近 {cfg.window_s:g} 秒に、{d_storage_lost} 件の記録を DB に保存できず失いました"))
+        if d_blind > 0:
+            issues.append(HealthIssue(W, "truncated_input", (
+                f"直近 {cfg.window_s:g} 秒に、キャプチャで切れていて読めなかった DNS が {d_blind} 件あります。"
+                f"その分の検知が漏れています(snaplen を 2048 にしてください)")))
         if (cfg.silence_s > 0 and sample.capture_alive
                 and now_ns - self._last_change_ns >= int(cfg.silence_s * _NS)):
             issues.append(HealthIssue(W, "silent", f"{cfg.silence_s:g} 秒以上、1 パケットも届いていません(取り込みの設定を確認)"))

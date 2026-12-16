@@ -20,6 +20,9 @@ LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 LOG_FORMATS = ("text", "json")
 BACKENDS = ("none", "memory", "sqlite", "postgres")
 DEFAULT_RUN_DIR = Path("/run/netsentinel")
+# 監視(run / live)が agent に頼む 1 フレームあたりの取得バイト数。DNS の長い名前・TLS ClientHello などを解析するのに必要。
+# 256 では長い DNS 名が切れて検知が漏れる(Step 15)。agent の既定(256)は、ヘッダ中心の記録(pcaptool record)のためにそのまま。
+MONITOR_SNAPLEN = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +33,7 @@ class AgentSection:
     run_dir: Path = DEFAULT_RUN_DIR
     uids: tuple[int, ...] = ()  # agent として許容する uid(空 = root と自分自身)
     iface: str = ""  # 監視するインターフェース(run では必須)
-    snaplen: int | None = None  # None = agent の既定
+    snaplen: int | None = MONITOR_SNAPLEN  # None = agent の既定(256。長い DNS 名などが切れる)
     bpf_filter: str | None = None
     loopback_interfaces: tuple[str, ...] = ()  # IN 側の複製を数えない IF 名(iface が lo なら自動)
     reconnect_initial_s: float = 0.5

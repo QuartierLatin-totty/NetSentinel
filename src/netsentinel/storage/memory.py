@@ -21,6 +21,7 @@ from netsentinel.core.models import (
     ActionRecord,
     Alert,
     AuditEntry,
+    Confidence,
     Counters,
     FlowQuery,
     FlowRecord,
@@ -171,7 +172,7 @@ class MemoryRepository:
             if run_id not in self._runs:
                 raise StorageError(f"run {run_id} はありません")
             for a in alerts:
-                self._alerts.append((self._next(), replace(a, run_id=run_id, severity=Severity(int(a.severity))), dump_details(a.details)))
+                self._alerts.append((self._next(), replace(a, run_id=run_id, severity=Severity(int(a.severity)), confidence=Confidence(int(a.confidence))), dump_details(a.details)))
             return len(alerts)
 
     # ---- 対応(Step 14) ----

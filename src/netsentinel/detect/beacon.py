@@ -13,7 +13,7 @@ from __future__ import annotations
 import statistics
 from collections import OrderedDict, deque
 
-from netsentinel.core.models import Alert, FlowRecord, Severity
+from netsentinel.core.models import Alert, Confidence, FlowRecord, Severity, evidence
 from netsentinel.detect.base import NS, Detector, DetectContext, Emit
 from netsentinel.detect.config import BeaconConfig
 from netsentinel.detect.netset import ip_text
@@ -94,7 +94,10 @@ class BeaconDetector(Detector):
                 f"{src} が {dst}:{r.server_port}/{proto} へ、約 {median:g} 秒おきに規則的に接続しています"
                 f"({len(pair.times)} 回、ばらつき {jitter:.0%}): ビーコニングの疑い",
                 {"port": r.server_port, "events": len(pair.times), "median_interval_s": round(median, 3), "jitter": round(jitter, 4),
-                 "max_jitter": cfg.max_jitter, "median_c2s_bytes": int(statistics.median(pair.c2s))}))
+                 "max_jitter": cfg.max_jitter, "median_c2s_bytes": int(statistics.median(pair.c2s)),
+                 **evidence(observed=len(pair.times), threshold=cfg.min_events, unit="回", window_s=round(pair.times[-1] / 1e9 - pair.times[0] / 1e9, 1),
+                            features={"median_interval_s": round(median, 3), "jitter": round(jitter, 4), "max_jitter": cfg.max_jitter})},
+                confidence=Confidence.HIGH if tight and len(pair.times) >= cfg.min_events * 3 else Confidence.MEDIUM if tight else Confidence.LOW))
 
     def tick(self, now_ns: int) -> None:
         cutoff = now_ns - self._expire_ns

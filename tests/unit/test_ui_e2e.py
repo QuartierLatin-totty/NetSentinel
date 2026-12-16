@@ -429,12 +429,15 @@ def hostile_alert(i: int, ts_ns: int, text: str, sev: int = 2) -> dict:
 
 
 def test_alerts_view_shows_stored_alerts_and_hostile_text_stays_inert(page, world) -> None:
-    from netsentinel.core.models import Alert, Severity
+    from netsentinel.core.models import Alert, Confidence, Severity, evidence
 
     now_ns = time.time_ns()
     repo = world.ctx.repo
     run = repo.runs()[0].run_id
-    repo.insert_alerts(run, [Alert(now_ns - i * 10**9, "dns", "odd_names", Severity.MEDIUM if i % 2 else Severity.HIGH, "10.0.0.5", "10.0.0.1", t, {"names": [t], "n": i})
+    # 標準の根拠(対象・単位・観測値)にも敵対的な文字列を入れる: 画面では、どれも文字として出るだけ
+    repo.insert_alerts(run, [Alert(now_ns - i * 10**9, "dns", "odd_names", Severity.MEDIUM if i % 2 else Severity.HIGH, "10.0.0.5", "10.0.0.1", t,
+                                   {"names": [t], "n": i, **evidence(observed=t, threshold=3, unit=t, window_s=10, sample=[t])},
+                                   confidence=Confidence.HIGH, subject=t)
                              for i, t in enumerate(EVIL_ALERT_TEXT)])
     login(page, world)
     page.get_by_role("link", name="アラート").click()
@@ -450,6 +453,8 @@ def test_alerts_view_shows_stored_alerts_and_hostile_text_stays_inert(page, worl
     assert "<img" not in html.replace("&lt;img", "") and "<svg" not in html.replace("&lt;svg", "")
     assert page.locator("#view-alerts [onerror], #view-alerts [onload], #view-alerts img, #view-alerts script").count() == 0
     assert page.locator("#view-alerts .pill.sev").count() >= 5 and {"3", "2"} <= set(page.eval_on_selector_all("#view-alerts .pill.sev", "els => els.map(e => e.dataset.sev)"))
+    assert page.locator("#view-alerts [data-role=evidence]").count() >= 5
+    assert "確信度 高" in page.inner_text("#view-alerts [data-role=evidence]")
     page.get_by_role("button", name="高のみ").click()
     until(page, "document.querySelectorAll('#view-alerts tbody tr').length > 0 && [...document.querySelectorAll('#view-alerts .pill.sev')].every(e => e.dataset.sev === '3')")
     page.get_by_role("button", name="1 時間").click()

@@ -18,15 +18,35 @@
 
 ## 基盤
 
-- **Alert**(`core/models/alert.py`): `ts_ns`(その通信の時刻。時計ではなく**パケット / フローの時刻**)、`detector`、`kind`、`severity`(LOW=1 / MEDIUM=2 / HIGH=3)、`src`、`dst`、`message`(日本語の理由)、`details`(根拠の辞書)。
+- **Alert**(`core/models/alert.py`): `ts_ns`(その通信の時刻。時計ではなく**パケット / フローの時刻**)、`detector`、`kind`、`severity`(LOW=1 / MEDIUM=2 / HIGH=3)、`src`、`dst`、`message`(日本語の理由)、`details`(根拠の辞書)、`confidence`(確信度。LOW=1 / MEDIUM=2 / HIGH=3)、`subject`(何についての検知か。ドメイン名など。無ければ空)。
 - **DetectionEngine**: `PacketConsumer` と `FlowExporter` を兼ねる。Monitor が他の消費者と同じ lock の中で呼ぶ(検知器は 1 スレッドからしか呼ばれない)。
   終了時は、フロー表を閉じたあとに閉じる(終了で吐き出されるフローも検知に届く)。
-- **重複の抑制**: `(検知器, 種類, 送信元, 宛先)` が同じアラートは、検知器ごとの `cooldown_s` の間 1 回だけ。抑制した数は次のアラートの `details.suppressed` に載る。
+- **重複の抑制**: `(検知器, 種類, 送信元, 宛先, 対象)` が同じアラートは、検知器ごとの `cooldown_s` の間 1 回だけ。抑制した数は次のアラートの `details.suppressed` に載る。
   **重大度が上がったときは cooldown 中でも出す**(例: ポートスキャン 15 ポートで MEDIUM、60 ポートで HIGH)。多数の相手を順に調べるスキャンは、相手ごとではなく送信元ごとに 1 件(`key_by_dst = False`)。
 - **許可リスト**(`[detect] allowlist`): 送信元か宛先が一致するアラートは出さない(数だけ `suppressed_allowlist` に数える)。自分の脆弱性スキャナ・監視ツール用。
 - **検知器の隔離**: 検知器の例外は検知器ごとに捕まえて数える。**連続 5 回失敗した検知器は外し**、健全性に `detect:<名前>` として出す(「見えていない」ことに気づけるように)。取り込みは止まらない。
 - **メモリは有限**: すべての検知器の状態(送信元・宛先・名前・組)に上限があり、送信元を偽って増やされても増えない。冷却用の表・直近のアラートも上限つき。
 - **内部 / 外部**: `[detect] home_nets`(空ならプライベートアドレス全般 = RFC 1918・リンクローカル・ULA 等)。
+
+### 重大度・確信度・根拠(Step 16)
+
+- **重大度(severity)** は「当たっていたときの影響の大きさ」、**確信度(confidence)** は「しきい値を、どれだけ超えていたか」。確率ではない。
+  `confidence_for(観測値, しきい値)`: 4 倍以上 = HIGH、2 倍以上 = MEDIUM、それ未満 = LOW(ビーコンだけは、間隔の揃い方と回数で決める。bad_ip は、実際の通信(接続の向き)が分かれば HIGH)。
+  重大度と確信度を分けるのは、「影響は大きいが確信は低い」(要確認)と「影響は小さいが確信は高い」(放置してよい)を見分けるため。
+- **標準の根拠**(`core.models.evidence(...)` で `details` に入れる。値が無いキーは入れない): `observed`(観測値)、`threshold`(しきい値)、`unit`(単位)、`window_s`(見た時間幅)、
+  `features`(判断に使った特徴)、`baseline`(いつもの値。Step 18 以降)、`sample`(短い実例)。従来のキー(`ports`、`names` など)は、そのまま残してある。
+- **対象(subject)**: 同じ送信元が別のドメインについて検知したとき、重複の抑制で 1 件にまとめてしまわないための 1 つ。DB には v4(`alerts.confidence`、`alerts.subject`。既存の行は MEDIUM / 空として読める)。
+- **画面**: アラートに「確信度 高 ・ 対象 … ・ 観測 120 SYN/秒 / 基準 50 SYN/秒 ・ 10 秒の間」を 1 行で出す(textContent のみ)。
+- **新しい検知は、自動対処につながらない**: `response/decide.py` は、ルールに無い検知器を SKIP_NO_RULE にする。検知・判断・遮断の責務は分けたまま。
+
+### 共通の入力と集計(Step 16)
+
+- **DnsEvent**(`core/models/dns_event.py`): UDP の DNS 1 パケットを**1 回だけ**読んだ結果(送信元・宛先・ポート・応答か・rcode・先頭の質問名・snaplen で切れていたか・状態)。
+  `analysis.DnsEventSource` が作り、`DnsStats` と DNS の検知器が同じものを共有する(Monitor が 1 つ作って両方に渡す。最後の 1 束だけ覚えていて、同じ束なら前の結果を返す)。
+  共有しなくても結果は同じ(単独で使うときは、それぞれが自分用を作る)。検知器は `wants_events` / `on_events(events)`、エンジンは `on_events()` で受ける。
+- **FeatureAggregator**(`detect/aggregate.py`): 内部ホストごとに、10 秒 × 60 区間(10 分)の通信量(入り・出)、接続の試行(外向きの SYN)、失敗(受けた RST)、外部の相手・宛先ポートの種類を数える。
+  **測るだけ**でアラートは出さない(Step 17 以降の検知が `features(host)` を読む)。上限: ホスト 1,024、区間ごとの種類 256、全体の種類 100,000(超えたら「以上」として、`overflow_*` に数える)。
+  足し算と上限つきの和集合だけなので `merge()` で合成できる(並列化の準備)。まだ Monitor には接続していない(Step 17 で、検知とあわせて接続する)。
 
 ## 検知器
 
@@ -72,12 +92,45 @@ netsentinel detect pcap capture.pcapng -c netsentinel.toml --json   # 1 行 1 �
 netsentinel detect check-list /etc/netsentinel/bad-ips.txt          # 一覧が読めるか(件数・読めなかった行)
 ```
 
-手順: 普段の通信を `netsentinel pcap record` で録る → `detect pcap` で流す → 出た誤検知について、しきい値を上げるか許可リスト・除外ポートに足す → もう一度流して消えたことを確かめる。
+手順: 普段の通信を `netsentinel pcap record --snaplen 2048` で録る(既定の 256 では長い DNS 名が切れて、検知の確認が実際と合わない)→ `detect pcap` で流す → 出た誤検知について、しきい値を上げるか許可リスト・除外ポートに足す → もう一度流して消えたことを確かめる。
 保存も API も使わない(読み取り専用の確認)。
+
+### キャプチャの長さ(snaplen)と「読めなかった入力」(Step 15)
+
+検知は、パケットの先頭 snaplen バイトだけを見る。**既定は 2048**(`netsentinel run` / `live`。`[agent] snaplen`、`live --snaplen`)。
+agent の既定(256)のままだと、長い DNS 名の問い合わせが途中で切れて名前を読めず、`dns/odd_names` が**黙って**見逃していた
+(実測: 名前が IPv4 で 200 文字以上、IPv6 で 190 文字以上)。DNS トンネルは名前を長く使うので、これは実害のある見逃しだった。
+
+* 読めなかった入力は検知器が数える(`DetectStats.blind`)。増えている間は、健全性に **`truncated_input`(WARN)** が出る。
+* `detect pcap --snaplen N` は、全長で録った pcap を「N バイトで取っていたら」の形に切り詰めて流す。切れて読めなかった入力があれば警告を出す。
+* agent の `--max-snaplen`(既定 2048)より大きい値は agent が断る(`not_allowed`)。上げるなら agent の起動引数も上げる。
+* 代償: 1 フレームあたりのメモリ・IPC の量が増える(測定は `docs/performance.md` 3.6)。**パケットの一部がメモリに載る**が、保存はしない(ペイロードの保存は既定で無効)。
+  `pcaptool record` の既定は agent の既定(256・ヘッダ中心)のまま。内容の一部を録りたいときだけ `--snaplen` を指定する(記録ファイルには通信の一部が残る)。
+
+### 検知の評価(`netsentinel detect eval`)
+
+検知を変えたときに、良くなったか・誤検知が増えていないかを、数字で比べる。ラベル付きの pcap の一覧(JSON)を流し、期待したアラートと突き合わせる:
+
+```json
+{"cases": [
+  {"name": "攻撃", "file": "attack.pcapng", "expect": ["port_scan/vertical", "dns/odd_names"]},
+  {"name": "ふつうの 1 日", "file": "calm.pcapng", "expect": []}
+]}
+```
+
+```
+netsentinel detect eval cases.json -c netsentinel.toml             # 表で表示
+netsentinel detect eval cases.json --json                          # JSON(前後の比較・記録用)
+netsentinel detect eval cases.json --snaplen 256                   # その snaplen で取っていたら
+netsentinel detect eval cases.json --strict                        # 見逃し・誤検知があれば終了コード 1(CI 向け)
+```
+
+`expect` は「検知器/種類」。空なら、何も出てはいけない(正常な通信)。結果は 検出 / 見逃し / 誤検知 と、検知器/種類ごとの適合率・再現率(分母が 0 なら `-`)。
+ファイル名は一覧の JSON があるディレクトリからの相対。利用者自身の通信を録った pcap も、同じ形で足せる。
 
 ## 保存・API・画面
 
-- **DB**: マイグレーション v2 で `alerts` テーブル(`ts_ns` に索引)。`netsentinel db migrate` で適用。runs の掃除は、アラートが参照している run を残す。
+- **DB**: マイグレーション v2 で `alerts` テーブル(`ts_ns` に索引)、v4 で `confidence` と `subject` の列。`netsentinel db migrate` で適用。runs の掃除は、アラートが参照している run を残す。
 - **API**: `GET /api/v1/alerts?since&limit(≤1000)&detector&min_severity&addr`。DB があれば履歴(`source: "db"`)、無ければ起動してからのメモリ上のぶん(`"memory"`)、検知も保存も無効なら 404 `detect_disabled`。`/api/v1/storage` にも件数。スナップショットの `alerts`(統計と直近 20 件)。
 - **画面**: 「アラート」タブ(期間・重大度で絞る)、概要の「検知」タイル・「最近のアラート」。アラートの文字列(メッセージ・根拠)にはパケット由来のものが入るので、**textContent だけ**で描き、制御文字・双方向制御は見える形にする(`docs/ui.md`)。
 - **CLI**: `netsentinel db alerts [--since --limit --detector --min-severity --addr --json]`、`db purge --alerts-days`、`db status` に件数。

@@ -1,4 +1,4 @@
-# NetSentinel ロードマップ(Step 14 完了時点)
+# NetSentinel ロードマップ(Step 16 完了時点)
 
 ## 完了
 Step 1〜5: 共通モデル / インターフェース列挙 / AF_PACKET / BPF / agent + IPC(特権分離)/ pcap 入出力 / Pipeline / pcaptool。
@@ -11,6 +11,9 @@ Step 11: ダッシュボード(概要 / 履歴 / フロー検索。標準ライ�
 Step 12: 統合テストと性能(mmap 受信リング・負荷試験 `netsentinel bench`・長時間観測 `netsentinel soak`・資源監視・GIL 切り替え間隔・複数プロセス化の判断)→ `docs/loadtest.md`、`docs/performance.md`。
 Step 13: 検知(ポートスキャン / SYN flood / DNS 異常 / ビーコニング / 悪性 IP。重複抑制・許可リスト・検知器の隔離・`alerts` の保存・API・画面・`netsentinel detect`・変異テスト)→ `docs/detect.md`。
 Step 14: 対応(nftables による期限つきの遮断。既定 off → dry_run → approve → auto。CAP_NET_ADMIN だけの別プロセス responder・自己ロックアウト防止・TTL(カーネルの set timeout)・監査ログ・`netsentinel response`・API/画面は読み取り専用・変異テスト)→ `docs/response.md`。
+
+Step 15: 検知の入力と評価の土台(監視時の snaplen の既定を 2048 に・切れて読めなかった入力の計数と健全性の警告 `truncated_input`・`netsentinel detect eval`・`detect pcap --snaplen`)→ `docs/detect.md`、`docs/performance.md` 3.6。
+Step 16: 検知の共通基盤(アラートに確信度・対象・標準の根拠 `evidence`・DB v4・画面の根拠表示・DNS を 1 回だけ読む `DnsEvent` / `DnsEventSource`・内部ホストごとの集計 `FeatureAggregator`(測るだけ・上限つき・合成可能))→ `docs/detect.md`「重大度・確信度・根拠」「共通の入力と集計」。
 
 ## 合意した決定
 | 項目 | 決定 | 影響 |
@@ -31,7 +34,11 @@ Step 14: 対応(nftables による期限つきの遮断。既定 off → dry_run
 | 12 | ✅ 完了 — 統合テストと性能(`docs/loadtest.md`)。複数プロセス化は測定の結果「今は不要」(見直す条件は `docs/performance.md`)。実機(WSL2)での長時間運転は利用者の環境で |
 | 13 | ✅ 完了 — 検知(`docs/detect.md`)。しきい値は家庭 LAN で誤検知が出にくい側。実際の通信での調整は利用者の環境で(`netsentinel detect pcap`)。悪性 IP の一覧は利用者が選ぶ |
 | 14 | ✅ 完了 — 対応(`docs/response.md`)。既定は off。実 nft は隔離した名前空間で検証済み(実パケットの遮断まで)。**WSL2 の実機・systemd での起動は利用者の環境で**(まず `dry_run`) |
-| 15 | ML 異常検知(任意) |
+| 15 | ✅ 完了 — 検知の入力と評価の土台(`docs/detect.md`) |
+| 16 | ✅ 完了 — 検知の共通基盤(`docs/detect.md`)。FeatureAggregator は Monitor にまだ接続していない(Step 17 の検知と一緒に接続) |
+| 17〜23 | 挙動の検知 → 「初めて」の記録と基準線 → TLS ClientHello → JA4 → DNS 強化 → 相関・可視化 → 安定化(製品ゴール v1)。詳細は管理表(`NetSentinel_進捗と残作業.xlsx`)の「ロードマップ」 |
+| 24〜26 | QUIC Initial と JA4(q) / 平文 HTTP / LAN センサー向け(条件付き) |
+| 27〜31 | 後回し: 処理効率・並列化、統計的異常検知と ML(以前の Step 15)、Rust、マルチキュー / NUMA / AF_XDP |
 
 ## 横断
 - 監視対象の通信は攻撃者が作れる前提: パーサは例外を出さず、メモリを無制限に使わず、毎回ファジング。

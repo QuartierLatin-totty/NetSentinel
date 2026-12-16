@@ -56,6 +56,9 @@ netsentinel live -i eth0 -c netsentinel.toml               # 端末表示も [fl
 | ファイルは通常のファイル・world-writable でない・256 KiB 以下、`O_NOFOLLOW` で開く | すり替え・巨大ファイル対策 |
 | **秘密(DB のパスワード)は設定ファイルに書かない** | `NETSENTINEL_DSN` 環境変数、または `dsn_file`(group/other に権限があれば拒否)。ログ・例外には出ない(`redact_dsn`) |
 
+`[agent] snaplen` の既定は **2048**(Step 15。長い DNS 名・TLS を読むのに必要。以前は書かないと agent の既定の 256 だった。`pcaptool record` の既定は今も agent の既定)。
+agent の `--max-snaplen`(既定 2048)以下にすること。超えると、agent が `not_allowed` で断り、`netsentinel run` は理由つきで終了する。
+
 agent の許可 IF などは、攻撃面を小さくするため**設定ファイルではなく agent の起動引数**(systemd のユニット)に残している。
 
 ## ログ
@@ -88,7 +91,7 @@ agent の許可 IF などは、攻撃面を小さくするため**設定ファ�
 
 ### スキーマとマイグレーション
 
-テーブル: `runs` / `flows` / `traffic_minutes` / `health_events` / `alerts`(Step 13・マイグレーション v2)/ `schema_migrations`。
+テーブル: `runs` / `flows` / `traffic_minutes` / `health_events` / `alerts`(Step 13・マイグレーション v2。v4 で `confidence` と `subject` を追加)/ `schema_migrations`。
 
 - 適用済みの migration は**変えない**(変更は新しい version を足す)。SHA-256 チェックサムで改変を検出。
 - DB のスキーマが**プログラムより新しければ拒否**(古いプログラムで壊さない)。欠番も拒否。

@@ -171,3 +171,26 @@ def test_monitor_with_the_engine_matches_a_monitor_without_it_on_everything_else
     va, vb = a.view(finished=True), b.view(finished=True)
     assert va.stats.totals == vb.stats.totals and va.flow_stats == vb.flow_stats
     assert va.health.level == vb.health.level and va.analysis.packets == vb.analysis.packets
+
+
+def test_truncated_dns_names_reach_the_engine_stats_and_the_monitor_health() -> None:
+    """snaplen 256 で切れた長い名前は、エンジンの統計 → 健全性の警告まで届く(検知が漏れていることを利用者が知れる)。"""
+    import random
+
+    from detect_builders import cut, dns_query_pkt
+
+    from netsentinel.core.models import HealthLevel
+    from netsentinel.detect import DetectConfig, DetectionEngine
+    from netsentinel.stats import HealthMonitor, HealthSample
+
+    eng = DetectionEngine(DetectConfig(), on_alert=[])
+    rnd = random.Random(5)
+    name = ".".join("".join(rnd.choice("abcdefghij234567") for _ in range(60)) for _ in range(4)) + ".t.io"
+    pairs = [cut(dns_query_pkt(1 + i, "10.0.0.5", name), 256) for i in range(5)]
+    eng.on_packets([f for f, _ in pairs], [s for _, s in pairs])
+    st = eng.stats()
+    assert st.blind == {"dns": 5} and st.to_dict()["blind"] == {"dns": 5}
+    m = HealthMonitor()
+    m.evaluate(HealthSample(frames_received=1), 0)
+    r = m.evaluate(HealthSample(frames_received=6, blind_inputs=sum(st.blind.values())), 10**9)
+    assert r.level == HealthLevel.WARN and any(i.code == "truncated_input" for i in r.issues)

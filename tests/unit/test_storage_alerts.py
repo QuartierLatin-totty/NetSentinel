@@ -6,7 +6,7 @@ import pytest
 from storage_helpers import KINDS, NS, T0, make_repo, mkflow
 
 from netsentinel.core.errors import StorageError
-from netsentinel.core.models import Alert, HealthEvent, Severity
+from netsentinel.core.models import Alert, Confidence, HealthEvent, Severity
 
 
 @pytest.fixture(params=KINDS)
@@ -33,6 +33,42 @@ def test_roundtrip_is_exact_including_details_and_unicode(repo, run) -> None:
     assert got.run_id == run and got.severity is Severity.MEDIUM and isinstance(got.severity, Severity)
     assert (got.ts_ns, got.detector, got.kind, got.src, got.dst) == (a.ts_ns, a.detector, a.kind, a.src, a.dst)
     assert got.message == a.message and got.details == a.details
+
+
+def test_confidence_and_subject_roundtrip_and_default(repo, run) -> None:
+    repo.insert_alerts(run, [mk(1, confidence=Confidence.HIGH, subject="例え.example.com"), mk(2)])
+    got = {a.ts_ns: a for a in repo.query_alerts()}
+    hi, dflt = got[T0 + NS], got[T0 + 2 * NS]
+    assert hi.confidence is Confidence.HIGH and isinstance(hi.confidence, Confidence) and hi.subject == "例え.example.com"
+    assert dflt.confidence is Confidence.MEDIUM and dflt.subject == ""
+    assert hi.to_dict()["confidence_name"] == "HIGH"
+
+
+def test_v3_database_upgrades_to_v4_keeping_old_alerts(tmp_path) -> None:
+    """v3 までの DB(信頼度・対象の列が無い)を開いて migrate すると、古い行は「中」「対象なし」で読め、新しい行も入る。"""
+    import sqlite3
+
+    from netsentinel.storage import SqlRepository, SqliteConnector
+    from netsentinel.storage.schema import MIGRATIONS, SQLITE
+
+    path = tmp_path / "old.db"
+    c = sqlite3.connect(path, isolation_level=None)
+    c.execute("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_ns BIGINT NOT NULL)")
+    for m in MIGRATIONS[:3]:
+        for st in m.statements(SQLITE):
+            c.execute(st)
+        c.execute("INSERT INTO schema_migrations VALUES (?, ?, ?, 0)", (m.version, m.name, m.checksum(SQLITE)))
+    c.close()
+    r = SqlRepository(SqliteConnector(path))
+    assert r.schema_version() == 3 and r.migrate() == [4]
+    run = r.start_run(T0, "eth0", {})
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.execute("INSERT INTO alerts (run_id, ts_ns, detector, kind, severity, src, dst, message, details) VALUES (?, 5, 'd', 'k', 2, 's', 'x', 'm', '{}')", (run,))
+    conn.close()
+    r.insert_alerts(run, [mk(1, confidence=Confidence.LOW, subject="s")])
+    old, new = sorted(r.query_alerts(), key=lambda a: a.ts_ns)
+    assert (old.confidence, old.subject) == (Confidence.MEDIUM, "") and (new.confidence, new.subject) == (Confidence.LOW, "s")
+    r.close()
 
 
 def test_empty_batch_is_a_noop_and_unknown_run_fails(repo, run) -> None:

@@ -5,7 +5,7 @@
 run_dir = "/run/netsentinel"  # agent のソケットがあるディレクトリ
 uids = []                     # agent として許容する uid(空 = root と自分自身)。専用ユーザーで動かすなら、その uid
 iface = ""                    # 監視するインターフェース(netsentinel run では必須。agent が許可しているもの)
-# snaplen = 256               # 1 フレームあたりの取得バイト数(省略 = agent の既定)
+# snaplen = 2048              # 1 フレームあたりの取得バイト数(既定 2048。agent の --max-snaplen 以下にする。小さいと長い DNS 名・TLS が解析できない)
 # bpf_filter = "not port 22"  # カーネルで絞る BPF 式(省略 = 全部)
 loopback_interfaces = []      # IN 側の複製を数えない IF 名(iface が "lo" なら自動)
 reconnect_initial_s = 0.5     # agent と切れたときの再接続の間隔(最初)

@@ -14,10 +14,19 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
-from netsentinel.core.models import Alert, FlowRecord, PacketSummary, RawFrame
+from netsentinel.core.models import Alert, Confidence, DnsEvent, FlowRecord, PacketSummary, RawFrame
 from netsentinel.detect.netset import IpSet
 
 Emit = Callable[[Alert], None]
+
+
+def confidence_for(observed: float, threshold: float) -> Confidence:
+    """確信度 = 実測値がしきい値をどれだけ超えたか。しきい値の 4 倍以上 = HIGH、2 倍以上 = MEDIUM、それ未満 = LOW。
+    確率ではない。「ぎりぎり超えただけ」と「大きく超えた」を区別して、利用者が確認の順番を決められるようにする。"""
+    if threshold <= 0:
+        return Confidence.MEDIUM
+    ratio = observed / threshold
+    return Confidence.HIGH if ratio >= 4 else Confidence.MEDIUM if ratio >= 2 else Confidence.LOW
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,12 +41,17 @@ class Detector:
     key_by_dst = True  # False: 重複の判定に宛先を使わない(同じ送信元が多数の宛先に同じことをしても、1 件にまとめる)
     wants_packets = False
     wants_flows = False
+    wants_events = False  # DnsEvent(エンジンが 1 回だけ解析した DNS)を受け取る
+    blind = 0  # 切れていて読めなかった入力の累計(snaplen が小さいと増える。健全性で警告する)
 
     def __init__(self, emit: Emit, ctx: DetectContext) -> None:
         self._emit = emit
         self.ctx = ctx
 
     def on_packets(self, frames: Sequence[RawFrame], summaries: Sequence[PacketSummary]) -> None:
+        pass
+
+    def on_events(self, events: Sequence[DnsEvent]) -> None:
         pass
 
     def on_flow(self, record: FlowRecord) -> None:

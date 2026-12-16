@@ -410,3 +410,11 @@ def test_detect_defaults_and_example_agree_and_default_is_enabled_and_json_safe(
     d = config_to_dict(cfg)
     json.dumps(d)
     assert d["detect"]["port_scan"]["min_ports"] == 15 and d["detect"]["bad_ip"]["files"] == []
+
+
+def test_monitoring_snaplen_defaults_to_2048_and_none_still_means_the_agent_default() -> None:
+    """既定の 256 では長い DNS 名・TLS が切れる(Step 15)。None を明示すれば、これまでどおり agent の既定にできる。"""
+    from netsentinel.config.schema import MONITOR_SNAPLEN, AgentSection
+
+    assert MONITOR_SNAPLEN == 2048 and AgentSection().snaplen == 2048
+    assert AgentSection(snaplen=None).snaplen is None

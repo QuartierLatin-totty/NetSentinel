@@ -23,6 +23,25 @@ def _positive(**values: float) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class AggregateConfig:
+    """特徴の集計(FeatureAggregator): 内部ホストごとの、10 秒ごとの通信量・接続の試行・相手の数。上限つき(メモリは入力に比例して増えない)。
+
+    1 ホストあたりの最大: slots × slot_s 秒ぶんを覚える。相手・ポートの種類は、1 つの区間で max_distinct まで、全体で max_set_entries 個まで
+    (超えたら数えるのをやめ、「以上」として扱う)。ホストは max_hosts まで(超えた分は数えない)。
+    """
+
+    slot_s: int = 10
+    slots: int = 60
+    max_hosts: int = 1024
+    max_distinct: int = 256
+    max_set_entries: int = 100_000
+
+    def __post_init__(self) -> None:
+        if min(self.slot_s, self.slots, self.max_hosts, self.max_distinct, self.max_set_entries) < 1:
+            raise ValueError("AggregateConfig の値はすべて 1 以上にしてください")
+
+
+@dataclass(frozen=True, slots=True)
 class PortScanConfig:
     """ポートスキャン: 1 つの送信元が、短い時間に、応答の無い(または、すぐ切られた)接続を、たくさんの違うポート / 相手に試す。
 

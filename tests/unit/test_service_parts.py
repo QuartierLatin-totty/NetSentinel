@@ -270,7 +270,7 @@ def run_db(argv, cfg, now_ns=T0 + 10 * NS):
 def test_db_status_and_runs(populated_db) -> None:
     cfg, _ = populated_db
     code, out = run_db(["status"], cfg)
-    assert code == 0 and "スキーマ version: 3" in out and "フロー: 6" in out and "通信量(分): 2" in out and "run 1" in out
+    assert code == 0 and "スキーマ version: 4" in out and "フロー: 6" in out and "通信量(分): 2" in out and "run 1" in out
     code, out = run_db(["runs"], cfg)
     assert code == 0 and "stopped" in out and "eth0" in out
 
@@ -319,7 +319,7 @@ def test_db_purge_uses_config_retention_and_overrides(populated_db) -> None:
 def test_db_migrate_on_a_fresh_database(tmp_path) -> None:
     cfg = cfg_file(tmp_path, f'[storage]\nbackend = "sqlite"\npath = "{tmp_path / "new.db"}"\n')
     code, out = run_db(["migrate"], cfg)
-    assert code == 0 and "version 0 → 3" in out
+    assert code == 0 and "version 0 → 4" in out
     assert "変更なし" in run_db(["migrate"], cfg)[1]
     assert (os.stat(tmp_path / "new.db").st_mode & 0o077) == 0
 

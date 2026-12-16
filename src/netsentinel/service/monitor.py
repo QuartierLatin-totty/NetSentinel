@@ -14,7 +14,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Any
 
-from netsentinel.analysis import AnalysisSink, AnalysisStats
+from netsentinel.analysis import AnalysisSink, AnalysisStats, DnsEventSource
 from netsentinel.core.interfaces import FlowExporter
 from netsentinel.core.models import Alert, FlowRecord, HealthReport, PacketSummary, RawFrame, StatsSnapshot
 from netsentinel.detect import DetectConfig, DetectionEngine, DetectStats
@@ -87,13 +87,15 @@ class Monitor:
         scfg = stats_config or StatsConfig(loopback_ifindexes=loopback_ifindexes)
         fcfg = flow_config or FlowConfig(loopback_ifindexes=loopback_ifindexes)
         dcfg = detect_config
-        self.detect: DetectionEngine | None = (DetectionEngine(dcfg, on_alert=on_alert, loopback_ifindexes=loopback_ifindexes)
+        # DNS は 1 パケット 1 回だけ解析して、統計と検知で共有する(IF の設定が食い違うときは共有せず、それぞれが従来どおりに読む)
+        dns_events = DnsEventSource((53,), scfg.loopback_ifindexes) if scfg.loopback_ifindexes == loopback_ifindexes else None
+        self.detect: DetectionEngine | None = (DetectionEngine(dcfg, on_alert=on_alert, loopback_ifindexes=loopback_ifindexes, dns_events=dns_events)
                                                if dcfg is not None and dcfg.enabled else None)
         self.flow = FlowTable([*flow_exporters, *([self.detect] if self.detect is not None else [])], fcfg)
         self._extra_disabled = extra_disabled  # () -> 止まっている部品の名前(対応マネージャなど、Monitor の外の部品)
         self._storage_probe = storage_probe  # () -> (down, enabled, lost): 保存層の状態を健全性に渡す
         self.traffic = TrafficStats(scfg)
-        self.dns = DnsStats(scfg)
+        self.dns = DnsStats(scfg, events=dns_events)
         self.flow_max = fcfg.max_flows
         self.health = HealthMonitor(health_config)
         self.wall_clock = wall_clock  # True: 更新のたびに壁時計で時間を進める(流れているとき)。False: パケットの時刻だけ(再生)
@@ -147,7 +149,8 @@ class Monitor:
             internal_errors=analysis.internal_errors, flows_active=flow_stats.flows_active, flows_max=self.flow_max,
             flows_evicted=flow_stats.evicted, late_dropped=snap.late_dropped,
             capture_alive=self.capture_alive and pipeline.source.connected and pipeline.end_reason in ("", "exhausted", "stopped"),
-            reconnects=pipeline.source.reconnects, storage_enabled=st_enabled, storage_down=st_down, storage_lost=st_lost)
+            reconnects=pipeline.source.reconnects, storage_enabled=st_enabled, storage_down=st_down, storage_lost=st_lost,
+            blind_inputs=sum(detect.blind.values()) if detect else 0)
         # 健全性の時計: 流れているときは壁時計。再生のときはパケットの時刻(再生の速さに依らず、同じ判定になる)
         health = self.health.evaluate(sample, now if self.wall_clock else snap.now_ns)
         return MonitorView(source=self.source_name, elapsed_s=(now - self._started) / 1e9, stats=snap, health=health,

@@ -15,8 +15,8 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 
-from netsentinel.core.models import Alert, FlowRecord, Severity
-from netsentinel.detect.base import NS, Detector, DetectContext, Emit
+from netsentinel.core.models import Alert, FlowRecord, Severity, evidence
+from netsentinel.detect.base import NS, Detector, DetectContext, Emit, confidence_for
 from netsentinel.detect.config import PortScanConfig
 from netsentinel.detect.netset import ip_text
 
@@ -111,15 +111,20 @@ class PortScanDetector(Detector):
             dst = ip_text(r.server_addr)
             msg = f"{where} {src} が {dst} の {n} 個のポートに、{cfg.window_s:g} 秒以内に接続を試みました(応答なし・すぐ切断): ポートスキャンの疑い"
             details = {"ports": n, "sample_ports": sample[:10], "window_s": cfg.window_s, "threshold": cfg.min_ports}
-            hi = cfg.min_ports * 4
+            details.update(evidence(observed=n, threshold=cfg.min_ports, unit="ポート", window_s=cfg.window_s,
+                                    features={"ports": n, "direction": "inbound" if outside else "internal"}, sample=sample[:10]))
+            hi, conf = cfg.min_ports * 4, confidence_for(n, cfg.min_ports)
         else:
             dst = ""
             msg = f"{where} {src} が、ポート {r.server_port} を {n} 台の相手に、{cfg.window_s:g} 秒以内に試みました(応答なし・すぐ切断): ネットワーク探索の疑い"
             details = {"port": r.server_port, "hosts": n, "sample_hosts": [ip_text(h) for h in sample[:5]], "window_s": cfg.window_s,
                        "threshold": cfg.min_hosts}
-            hi = cfg.min_hosts * 4
+            details.update(evidence(observed=n, threshold=cfg.min_hosts, unit="台", window_s=cfg.window_s,
+                                    features={"hosts": n, "port": r.server_port}, sample=[ip_text(h) for h in sample[:5]]))
+            hi, conf = cfg.min_hosts * 4, confidence_for(n, cfg.min_hosts)
         details["direction"] = "inbound" if outside else "internal"
-        self._emit(Alert(ts, self.name, kind, Severity.HIGH if n >= hi else Severity.MEDIUM, src, dst, msg, details))
+        self._emit(Alert(ts, self.name, kind, Severity.HIGH if n >= hi else Severity.MEDIUM, src, dst, msg, details,
+                         confidence=conf))
 
     def tick(self, now_ns: int) -> None:
         cutoff = now_ns - self._window_ns

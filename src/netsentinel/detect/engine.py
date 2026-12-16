@@ -23,7 +23,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from netsentinel.core.models import Alert, FlowRecord, PacketSummary, RawFrame, Severity
+from netsentinel.analysis.dns_events import DnsEventSource
+from netsentinel.core.models import Alert, DnsEvent, FlowRecord, PacketSummary, RawFrame, Severity
 from netsentinel.detect.base import DetectContext, Detector
 from netsentinel.detect.config import DetectConfig
 from netsentinel.detect.netset import PRIVATE_NETWORKS, parse_set
@@ -46,11 +47,12 @@ class DetectStats:
     disabled: tuple[str, ...] = ()
     tracked: dict[str, int] = field(default_factory=dict)  # 検知器ごとの、覚えている状態の数
     detectors: tuple[str, ...] = ()  # 動いている検知器
+    blind: dict[str, int] = field(default_factory=dict)  # 検知器ごとの、切れていて読めなかった入力の累計
 
     def to_dict(self) -> dict[str, Any]:
         return {"alerts": self.alerts, "by_detector": dict(self.by_detector), "suppressed_cooldown": self.suppressed_cooldown,
                 "suppressed_allowlist": self.suppressed_allowlist, "errors": self.errors, "sink_errors": self.sink_errors,
-                "disabled": list(self.disabled), "tracked": dict(self.tracked), "detectors": list(self.detectors)}
+                "disabled": list(self.disabled), "tracked": dict(self.tracked), "detectors": list(self.detectors), "blind": dict(self.blind)}
 
 
 def build_detectors(cfg: DetectConfig, emit: Callable[[Alert], None], ctx: DetectContext) -> list[Detector]:
@@ -80,7 +82,9 @@ class DetectionEngine:
     exporter_name = "DetectionEngine"
 
     def __init__(self, cfg: DetectConfig | None = None, *, on_alert: Sequence[Callable[[Alert], None]] = (),
-                 loopback_ifindexes: frozenset[int] = frozenset(), detectors: Sequence[Detector] | None = None) -> None:
+                 loopback_ifindexes: frozenset[int] = frozenset(), detectors: Sequence[Detector] | None = None,
+                 dns_events: DnsEventSource | None = None) -> None:
+        """dns_events: DnsStats と共有する DnsEventSource(同じパケットの DNS を 1 回だけ解析する)。省略すると自分用を作る。"""
         self.cfg = cfg or DetectConfig()
         self._sinks = list(on_alert)
         self._allow = parse_set(self.cfg.allowlist)
@@ -88,7 +92,7 @@ class DetectionEngine:
         self.ctx = DetectContext(home=home, loopback_ifindexes=loopback_ifindexes)
         self._lock = threading.Lock()  # recent / 統計(読む側が別スレッドのため)
         self._recent: deque[Alert] = deque(maxlen=self.cfg.recent_max)
-        self._last: OrderedDict[tuple[str, str, str, str], tuple[int, Severity, int]] = OrderedDict()  # key → (ts, 重大度, 抑制数)
+        self._last: OrderedDict[tuple[str, str, str, str, str], tuple[int, Severity, int]] = OrderedDict()  # key → (ts, 重大度, 抑制数)
         self._cooldown: dict[str, float] = {}
         self._key_dst: dict[str, bool] = {}
         self._alerts = 0
@@ -101,7 +105,9 @@ class DetectionEngine:
         for d in self._dets:
             self._cooldown[d.name] = d.cooldown_s
             self._key_dst[d.name] = d.key_by_dst
+        self._dns_events = dns_events if dns_events is not None else DnsEventSource((53,), loopback_ifindexes)
         self._pkt = [d for d in self._dets if d.wants_packets]
+        self._evt = [d for d in self._dets if d.wants_events]
         self._flow = [d for d in self._dets if d.wants_flows]
         self._closed = False
 
@@ -112,7 +118,7 @@ class DetectionEngine:
                 self._sup_allow += 1
             return
         cooldown_ns = int(self._cooldown.get(alert.detector, 300.0) * _NS)
-        key = alert.key if self._key_dst.get(alert.detector, True) else (alert.detector, alert.kind, alert.src, "")
+        key = alert.key if self._key_dst.get(alert.detector, True) else (alert.detector, alert.kind, alert.src, "", alert.subject)
         with self._lock:
             prev = self._last.get(key)
             if prev is not None and abs(alert.ts_ns - prev[0]) < cooldown_ns and alert.severity <= prev[1]:
@@ -164,6 +170,14 @@ class DetectionEngine:
     def on_packets(self, frames: Sequence[RawFrame], summaries: Sequence[PacketSummary]) -> None:
         for d in self._pkt:
             self._guard(d, d.on_packets, frames, summaries)
+        if self._evt:  # DNS は、ここで 1 回だけ読む(DnsStats と共有していれば、すでに読んだ結果を使う)
+            events = self._dns_events.events(frames, summaries)
+            if events:
+                self.on_events(events)
+
+    def on_events(self, events: Sequence[DnsEvent]) -> None:
+        for d in self._evt:
+            self._guard(d, d.on_events, events)
 
     def on_flow(self, record: FlowRecord) -> None:
         for d in self._flow:
@@ -201,7 +215,8 @@ class DetectionEngine:
                 alerts=self._alerts, by_detector=dict(self._by_detector), suppressed_cooldown=self._sup_cool,
                 suppressed_allowlist=self._sup_allow, errors=self._errors, sink_errors=self._sink_errors,
                 disabled=tuple(sorted(self._disabled)), tracked={d.name: d.tracked() for d in self._dets},
-                detectors=tuple(d.name for d in self._dets if d.name not in self._disabled))
+                detectors=tuple(d.name for d in self._dets if d.name not in self._disabled),
+                blind={d.name: d.blind for d in self._dets if d.blind})
 
 
 def _with_details(alert: Alert, **extra: Any) -> Alert:

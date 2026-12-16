@@ -158,11 +158,11 @@ def test_udp_header_cut_by_snaplen_is_ignored_even_if_port_zero_is_configured() 
 
 
 def test_parse_is_limited_to_1500_bytes(monkeypatch) -> None:
-    from netsentinel.stats import dns_stats
+    from netsentinel.analysis import dns_events
 
     seen: list[int] = []
-    real = dns_stats.parse_dns
-    monkeypatch.setattr(dns_stats, "parse_dns", lambda data: (seen.append(len(data)), real(data))[1])
+    real = dns_events.parse_dns
+    monkeypatch.setattr(dns_events, "parse_dns", lambda data: (seen.append(len(data)), real(data))[1])
     big = dnsb.simple_query("a.example.com") + b"\x00" * 5000  # 巨大なメッセージでも、読むのは先頭の 1500 バイトまで
     ds = DnsStats()
     feed(ds, [raw(udp4_frame(big, 40000, 53))])

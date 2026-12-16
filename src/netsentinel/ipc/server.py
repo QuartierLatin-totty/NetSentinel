@@ -621,7 +621,8 @@ class AgentServer:
             raise AgentError(ErrorCode.NOT_ALLOWED, f"インターフェース '{iface}' は許可されていません")
         if snaplen > self._cfg.max_snaplen:
             raise AgentError(ErrorCode.NOT_ALLOWED,
-                             f"snaplen {snaplen} は上限 {self._cfg.max_snaplen} を超えています")
+                             f"snaplen {snaplen} は上限 {self._cfg.max_snaplen} を超えています"
+                             "(agent の --max-snaplen を上げるか、core 側の snaplen を下げてください。下げると長い DNS 名などが解析できなくなります)")
         if snaplen < 1:
             raise AgentError(ErrorCode.BAD_REQUEST, "snaplen は 1 以上でなければなりません")
         if not self._data.wait_connected(self._cfg.data_wait_s):

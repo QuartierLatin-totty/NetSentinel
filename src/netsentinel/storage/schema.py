@@ -159,6 +159,14 @@ def _v3(d: Dialect) -> list[str]:
     ]
 
 
+def _v4(d: Dialect) -> list[str]:
+    """アラートの信頼度と対象(Step 16)。既存の行は「中」「対象なし」として読める(既定値)。適用済みの migration は書き換えない。"""
+    return [
+        "ALTER TABLE alerts ADD COLUMN confidence SMALLINT NOT NULL DEFAULT 2",
+        "ALTER TABLE alerts ADD COLUMN subject TEXT NOT NULL DEFAULT ''",
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class Migration:
     version: int
@@ -173,7 +181,7 @@ class Migration:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-MIGRATIONS: tuple[Migration, ...] = (Migration(1, "initial", _v1), Migration(2, "alerts", _v2), Migration(3, "response", _v3))
+MIGRATIONS: tuple[Migration, ...] = (Migration(1, "initial", _v1), Migration(2, "alerts", _v2), Migration(3, "response", _v3), Migration(4, "alert_evidence", _v4))
 LATEST_VERSION = MIGRATIONS[-1].version
 assert [m.version for m in MIGRATIONS] == list(range(1, LATEST_VERSION + 1))
 

@@ -13,10 +13,10 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from netsentinel.core.models import Alert, PacketSummary, RawFrame, Severity
+from netsentinel.core.models import Alert, PacketSummary, RawFrame, Severity, evidence
 from netsentinel.core.models.packet import F_LATER_FRAGMENT
 from netsentinel.core.models.raw_frame import Direction
-from netsentinel.detect.base import Detector, DetectContext, Emit, SecondClock
+from netsentinel.detect.base import Detector, DetectContext, Emit, SecondClock, confidence_for
 from netsentinel.detect.config import SynFloodConfig
 from netsentinel.detect.netset import ip_text
 
@@ -98,7 +98,10 @@ class SynFloodDetector(Detector):
         self._emit(Alert((sec + 1) * 1_000_000_000 - 1, self.name, "distributed" if distributed else "single_source",
                          Severity.HIGH if high else Severity.MEDIUM, src_t, dst_t, msg,
                          {"syn_per_s": count, "seconds": seconds, "sources": len(srcs), "synack_per_s": synacks,
-                          "response_ratio": round(ratio, 3), "threshold": cfg.syn_per_s, "sustain_s": cfg.sustain_s}))
+                          "response_ratio": round(ratio, 3), "threshold": cfg.syn_per_s, "sustain_s": cfg.sustain_s,
+                          **evidence(observed=count, threshold=cfg.syn_per_s, unit="SYN/秒", window_s=seconds,
+                                     features={"sources": len(srcs), "synack_per_s": synacks, "response_ratio": round(ratio, 3)})},
+                         confidence=confidence_for(count, cfg.syn_per_s)))
 
     def tick(self, now_ns: int) -> None:
         self._clock.tick(now_ns)

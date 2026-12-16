@@ -1,5 +1,6 @@
-from netsentinel.core.models.alert import Alert, Severity
+from netsentinel.core.models.alert import Alert, Confidence, Severity, evidence
 from netsentinel.core.models.capture import CaptureStats, FrameSourceStats
+from netsentinel.core.models.dns_event import DNS_FRAGMENT, DNS_OK, DNS_UNDECODABLE, DnsEvent
 from netsentinel.core.models.flow import EndReason, FlowRecord, TcpState
 from netsentinel.core.models.interface import InterfaceInfo, OperState
 from netsentinel.core.models.packet import PacketSummary
@@ -34,6 +35,12 @@ __all__ = [
     "ActionRecord",
     "AuditEntry",
     "Alert",
+    "Confidence",
+    "DNS_FRAGMENT",
+    "DNS_OK",
+    "DNS_UNDECODABLE",
+    "DnsEvent",
+    "evidence",
     "Severity",
     "PURGE_KINDS",
     "FlowQuery",

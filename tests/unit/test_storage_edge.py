@@ -129,7 +129,7 @@ def test_concurrent_migrations_from_two_connections_apply_once(tmp_path) -> None
         [t.start() for t in ts]
         [t.join(20) for t in ts]
         assert not errors, errors
-        assert sorted(results) == [[], [1, 2, 3]]  # 片方だけが適用し、もう片方は「適用済み」を見る
+        assert sorted(results) == [[], [1, 2, 3, 4]]  # 片方だけが適用し、もう片方は「適用済み」を見る
 
 
 def test_clean_status_removes_delete_character() -> None:

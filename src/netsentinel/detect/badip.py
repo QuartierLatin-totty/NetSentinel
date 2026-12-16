@@ -13,7 +13,7 @@ from collections import OrderedDict
 from collections.abc import Sequence
 from operator import attrgetter
 
-from netsentinel.core.models import Alert, PacketSummary, RawFrame, Severity
+from netsentinel.core.models import Alert, Confidence, PacketSummary, RawFrame, Severity, evidence
 from netsentinel.core.models.raw_frame import Direction
 from netsentinel.detect.base import NS, Detector, DetectContext, Emit
 from netsentinel.detect.config import BadIpConfig
@@ -77,17 +77,19 @@ class BadIpDetector(Detector):
         self.hits += 1
         if syn is not None:
             if syn.dst == a:
-                kind, sev, src, dst = "outbound", Severity.HIGH, syn.src, a
+                kind, sev, src, dst, conf = "outbound", Severity.HIGH, syn.src, a, Confidence.HIGH
                 msg = f"{ip_text(src)} が、悪性 IP の一覧にある {ip_text(a)}:{syn.dport} へ接続を始めました"
             else:
-                kind, sev, src, dst = "inbound", Severity.LOW, a, syn.dst
+                kind, sev, src, dst, conf = "inbound", Severity.LOW, a, syn.dst, Confidence.HIGH
                 msg = f"悪性 IP の一覧にある {ip_text(a)} が、{ip_text(syn.dst)}:{syn.dport} へ接続を始めました"
         else:
             other = pkt.dst if pkt.src == a else pkt.src
-            kind, sev, src, dst = "contact", Severity.MEDIUM, a, other
+            kind, sev, src, dst, conf = "contact", Severity.MEDIUM, a, other, Confidence.MEDIUM  # 向きが分からない分、確信度を下げる
             msg = f"悪性 IP の一覧にある {ip_text(a)} と、{ip_text(other)} が通信しています(接続の開始は見ていないので、向きは不明)"
         self._emit(Alert(pkt.ts_ns, self.name, kind, sev, ip_text(src), ip_text(dst), msg,
-                         {"listed": ip_text(a), "proto": pkt.proto, "sport": pkt.sport, "dport": pkt.dport, "list_size": len(self.bad)}))
+                         {"listed": ip_text(a), "proto": pkt.proto, "sport": pkt.sport, "dport": pkt.dport, "list_size": len(self.bad),
+                          **evidence(features={"listed": ip_text(a), "direction_known": syn is not None}, list_size=len(self.bad))},
+                         confidence=conf))
 
     def tracked(self) -> int:
         return len(self._reported)

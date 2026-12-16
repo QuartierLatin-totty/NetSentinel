@@ -7,14 +7,15 @@ from api_helpers import Api
 from storage_helpers import NS
 
 from netsentinel.api import ApiContext, SnapshotHub
-from netsentinel.core.models import Alert, Severity
+from netsentinel.core.models import Alert, Confidence, Severity
 from netsentinel.storage import MemoryRepository, SqlRepository, SqliteConnector
 
 NOW = 1_800_000_000 * NS
 
 
 def mk(i: int, *, detector="dns", sev=Severity.MEDIUM, src="10.0.0.5", dst="10.0.0.1", message=None) -> Alert:
-    return Alert(NOW - i * 60 * NS, detector, "k", sev, src, dst, message or f"m{i}", {"i": i})
+    return Alert(NOW - i * 60 * NS, detector, "k", sev, src, dst, message or f"m{i}", {"i": i},
+                 confidence=Confidence.HIGH if i == 1 else Confidence.MEDIUM, subject="evil.example" if i == 1 else "")
 
 
 ALERTS = [mk(1, detector="port_scan", sev=Severity.HIGH, src="203.0.113.9", dst="10.0.0.2"), mk(2), mk(3, sev=Severity.LOW, src="10.0.0.6"),
@@ -49,6 +50,8 @@ def test_default_is_the_last_24_hours_newest_first_from_the_db(db_api) -> None:
     assert [a["message"] for a in body["alerts"]] == ["m1", "m2", "m3", "m30"]  # 2000 分前(24 時間より前)は入らない
     a = body["alerts"][0]
     assert set(a) >= {"ts_ns", "detector", "kind", "severity", "severity_name", "src", "dst", "message", "details"} and a["severity_name"] == "HIGH"
+    assert (a["confidence"], a["confidence_name"], a["subject"]) == (3, "HIGH", "evil.example")  # 信頼度・対象も DB を通って届く
+    assert (body["alerts"][1]["confidence_name"], body["alerts"][1]["subject"]) == ("MEDIUM", "")
 
 
 def test_filters_and_limit(db_api) -> None:

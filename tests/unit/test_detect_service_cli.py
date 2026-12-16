@@ -234,3 +234,78 @@ def test_db_status_shows_the_alert_count_and_purge_removes_old_alerts(stored) ->
     assert code == 0
     assert "アラート: 0" in run_db(["status"], cfg, far)[1]
     assert run_db(["alerts", "--since", "800d"], cfg, far)[1].strip() == ""
+
+
+# ---------------------------------------------------------------- detect eval / --snaplen
+def write_cases(d: Path, cases: list[dict]) -> Path:
+    p = d / "cases.json"
+    p.write_text(json.dumps({"cases": cases}))
+    return p
+
+
+def test_detect_eval_reproduces_the_known_results_and_scores_each_detector(files, tmp_path) -> None:
+    """合成の攻撃 6 種が全部見つかり、正常な通信では 0 件(Step 13 の基準)。評価コマンドがそれを数字で再現する。"""
+    attack, calm, bl = files
+    cases = write_cases(tmp_path, [
+        {"name": "攻撃", "file": str(attack), "expect": sorted(f"{d}/{k}" for d, k in EXPECTED)},
+        {"name": "正常", "file": str(calm), "expect": []}])
+    code, out = run_detect(["eval", str(cases), "-c", str(toml(tmp_path, bl)), "--strict", "--json"])
+    assert code == 0, out
+    res = json.loads(out)
+    assert (res["detected"], res["missed"], res["false_positive"]) == (6, 0, 0)
+    assert res["kinds"]["dns/odd_names"] == {"detected": 1, "missed": 0, "false_positive": 0, "precision": 1.0, "recall": 1.0}
+    assert [c["alerts"] for c in res["cases"]] == [8, 0]
+
+
+def test_detect_eval_text_reports_misses_and_false_positives_and_strict_fails(files, tmp_path) -> None:
+    attack, calm, bl = files
+    cases = write_cases(tmp_path, [
+        {"name": "期待しすぎ", "file": str(attack), "expect": ["dns/odd_names", "dns/never_happens"]},
+        {"name": "正常のはずが", "file": str(attack), "expect": []}])
+    code, out = run_detect(["eval", str(cases), "-c", str(toml(tmp_path, bl))])
+    assert code == 0  # --strict でなければ、結果を見せるだけ
+    assert "見逃し: dns/never_happens" in out and "誤検知: " in out and "NG" in out
+    assert "適合率" in out and "再現率" in out
+    code, _ = run_detect(["eval", str(cases), "-c", str(toml(tmp_path, bl)), "--strict"])
+    assert code == 1
+
+
+def test_detect_eval_rejects_bad_manifests_and_missing_files(files, tmp_path) -> None:
+    attack, _, bl = files
+    bad = [
+        "not json", '{"cases": []}', '{"cases": [{"file": "a.pcap", "extra": 1}]}', '{"cases": [{"file": "a.pcap", "expect": ["no-slash"]}]}',
+        '{"cases": [{"file": "a.pcap", "expect": [1]}]}', '[]']
+    for text in bad:
+        p = tmp_path / "bad.json"
+        p.write_text(text)
+        code = detect_cmd.main(["eval", str(p)], env={}, out=io.StringIO())
+        assert code == detect_cmd.EX_CONFIG, text
+    assert detect_cmd.main(["eval", str(tmp_path / "none.json")], env={}, out=io.StringIO()) == 2
+    p = write_cases(tmp_path, [{"file": "missing.pcapng", "expect": []}])
+    assert detect_cmd.main(["eval", str(p), "-c", str(toml(tmp_path, bl))], env={}, out=io.StringIO()) == detect_cmd.EX_CONFIG
+
+
+def test_detect_pcap_snaplen_replays_the_capture_cut_short_and_warns_that_detection_is_blind(tmp_path) -> None:
+    """全長で録った長い DNS 名の pcap を --snaplen 256 で流すと、取り逃す。それを警告で知らせる(Step 15)。"""
+    from detect_traffic import Day
+    from test_detect_dns import long_tunnel_name
+
+    from netsentinel.loadtest.frames import ip4
+
+    day = Day(7)
+    for i in range(40):
+        day.dns(1 + i * 0.5, ip4(0x0A000510), long_tunnel_name(day.rnd, 250))
+    path = tmp_path / "tunnel.pcapng"
+    with PcapNgWriter(path) as w:
+        for f in day.frames():
+            w.write(f)
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('[logging]\nlevel = "ERROR"\n')
+    code, full = run_detect(["pcap", str(path), "-c", str(cfg)])
+    assert code == 0 and "dns/odd_names" in full and "警告" not in full
+    code, cut = run_detect(["pcap", str(path), "-c", str(cfg), "--snaplen", "256"])
+    assert code == 0 and "dns/odd_names" not in cut
+    assert "警告: キャプチャが短くて読めなかった入力があります(dns 40 件)" in cut
+    code, wide = run_detect(["pcap", str(path), "-c", str(cfg), "--snaplen", "2048"])
+    assert "dns/odd_names" in wide and "警告" not in wide
+    assert detect_cmd.main(["pcap", str(path), "--snaplen", "5"], env={}, out=io.StringIO()) == detect_cmd.EX_CONFIG
