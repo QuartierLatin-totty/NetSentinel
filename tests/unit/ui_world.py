@@ -16,6 +16,8 @@ from api_helpers import Api
 from test_live import frame
 from test_service import read_db, sqlite_cfg
 
+from netsentinel.detect import DetectConfig
+from netsentinel.service.analysis import build_analysis
 from netsentinel.api import ApiContext, SnapshotHub
 from netsentinel.core.models import Direction
 from netsentinel.pcap import PcapNgWriter
@@ -101,7 +103,7 @@ def make_world(tmp: Path) -> World:
     if not base["flows"]["top"]:  # フロー表は終了時に空になる実装なら、保存したフローから「いま続いているもの」の代わりを作る
         from netsentinel.core.models import FlowQuery
         base["flows"]["top"] = [f.to_dict() for f in repo.query_flows(FlowQuery(limit=8))]
-    ctx = ApiContext(hub=SnapshotHub(), repo=repo, status=lambda: {"version": "e2e", "source": "w.pcapng", "uptime_s": 1.0, **base["service"]})
+    ctx = ApiContext(hub=SnapshotHub(), repo=repo, analysis=build_analysis(DetectConfig()), status=lambda: {"version": "e2e", "source": "w.pcapng", "uptime_s": 1.0, **base["service"]})
     api = Api(ctx).__enter__()
     world = World(tmp, api, base, api.port, ctx)
     world.publish()

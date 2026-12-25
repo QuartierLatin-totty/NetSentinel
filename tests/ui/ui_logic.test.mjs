@@ -6,6 +6,8 @@ const base = new URL("../../src/netsentinel/api/static/", import.meta.url);
 const util = await import(new URL("util.js", base));
 const { LiveSocket, ApiClient, ApiError, tokenStore } = await import(new URL("client.js", base));
 const { trafficToSeries } = await import(new URL("history.js", base));
+const alertsView = await import(new URL("alerts.js", base));
+const hostsView = await import(new URL("hosts.js", base));
 
 test("safeText: 制御文字・双方向制御・行区切りを見える形にし、長いものは切る", () => {
   assert.equal(util.safeText("abc"), "abc");
@@ -265,4 +267,34 @@ test("tokenStore: sessionStorage が使えなくてもメモリで動く", () =>
   assert.equal([...store.values()][0], "t2");
   tokenStore.clear();
   assert.equal(store.size, 0);
+});
+
+test("evidenceText: 観測値・基準値・単位・窓・確信度・対象を 1 行にする。無いものは出さない。敵対的な文字列は見える形にする", () => {
+  const a = { confidence: 3, subject: "example.com", details: { observed: 120, threshold: 50, unit: "SYN/秒", window_s: 10, features: { x: 1 } } };
+  assert.equal(alertsView.evidenceText(a), "確信度 高 ・ 対象 example.com ・ 観測 120 SYN/秒 / 基準 50 SYN/秒 ・ 10 秒の間");
+  assert.equal(alertsView.evidenceText({ confidence: 1, details: { observed: 3 } }), "確信度 低 ・ 観測 3");
+  assert.equal(alertsView.evidenceText({ details: {} }), "");
+  assert.equal(alertsView.evidenceText({ confidence: 9, details: null }), "");
+  assert.equal(alertsView.evidenceText(null), "");
+  const bad = alertsView.evidenceText({ confidence: 2, subject: "a\u202eb\n" + "x".repeat(200), details: { observed: "\u001b[31m", threshold: { a: 1 }, unit: "\u0000" } });
+  assert.ok(!/[\u0000-\u001f\u202e]/.test(bad));
+  assert.ok(bad.includes("\\u{202e}") && bad.includes("…"));
+});
+
+test("detailsText: 標準の根拠は省き、検知器固有のキーだけを出す", () => {
+  assert.equal(alertsView.detailsText({ observed: 5, threshold: 3, unit: "回", window_s: 10, features: {}, baseline: 1, sample: ["a"], ports: [1, 2], n: 7 }), "ports=1, 2 / n=7");
+  assert.equal(alertsView.detailsText(null), "");
+});
+
+test("hosts: 点数の内訳と incident の段階を、文字にする(上限・敵対的な文字列・空)", () => {
+  const parts = [{ detector: "bad_name", points: 12, count: 3, capped: true }, { detector: "beacon", points: 4.5, count: 2, capped: false }];
+  assert.equal(hostsView.breakdownText(parts), "悪性ドメイン・SNI 12点(3 件・上限) + ビーコニング 4.5点(2 件)");
+  assert.equal(hostsView.breakdownText([]), "");
+  assert.equal(hostsView.breakdownText(null), "");
+  const evil = hostsView.breakdownText([{ detector: "x\u202e\n", points: 1, count: 1, capped: false }]);
+  assert.ok(!/[\u0000-\u001f\u202e]/.test(evil) && evil.includes("\\u{202e}"));
+  assert.equal(hostsView.stagesText([{ label: "探索" }, { label: "外部との接触" }]), "探索 → 外部との接触");
+  assert.equal(hostsView.stagesText(undefined), "");
+  assert.equal(alertsView.detectorName("ja4"), "TLS クライアントの指紋(JA4)");
+  assert.equal(alertsView.detectorName("dns_domain"), "DNS の名前(トンネル・DGA)");
 });

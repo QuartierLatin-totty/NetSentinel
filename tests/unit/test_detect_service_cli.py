@@ -21,7 +21,7 @@ from netsentinel.service import Service
 from netsentinel.storage import SqlRepository, SqliteConnector
 
 EXPECTED = {("port_scan", "vertical"), ("syn_flood", "distributed"), ("dns", "nxdomain_burst"), ("dns", "odd_names"), ("beacon", "tcp"),
-            ("bad_ip", "outbound")}
+            ("bad_ip", "outbound"), ("dns_domain", "dga_suspect")}
 
 
 @pytest.fixture(scope="module")
@@ -64,9 +64,9 @@ def test_service_stores_alerts_in_the_database_and_they_survive_for_the_api(file
     repo = SqlRepository(SqliteConnector(db))
     repo.migrate()
     got = repo.query_alerts()
-    assert {(a.detector, a.kind) for a in got} == EXPECTED and len(got) == 8
+    assert {(a.detector, a.kind) for a in got} == EXPECTED and len(got) == 9
     assert {a.run_id for a in got} == {repo.runs()[0].run_id}
-    assert repo.counts().alerts == 8 and svc.writer.stats().written_alerts == 8 and svc.writer.stats().lost == 0
+    assert repo.counts().alerts == 9 and svc.writer.stats().written_alerts == 9 and svc.writer.stats().lost == 0
     assert all(a.ts_ns // NS >= DAY0 for a in got)  # 時刻は通信の時刻(いまの時計ではない)
 
 
@@ -79,7 +79,7 @@ def test_store_alerts_false_keeps_the_ring_but_writes_nothing(files, tmp_path) -
     assert svc.run() == 0
     repo = SqlRepository(SqliteConnector(db))
     repo.migrate()
-    assert repo.counts().alerts == 0 and svc.monitor.detect.stats().alerts == 8
+    assert repo.counts().alerts == 0 and svc.monitor.detect.stats().alerts == 9
 
 
 def test_normal_traffic_through_the_service_stores_no_alert(files, tmp_path) -> None:
@@ -119,16 +119,16 @@ def test_detect_pcap_text_lists_every_attack_and_the_summary(files, tmp_path) ->
     assert code == 0
     for needle in ("port_scan/vertical", "syn_flood/distributed", "dns/nxdomain_burst", "dns/odd_names", "beacon/tcp", "bad_ip/outbound"):
         assert needle in out, needle
-    assert "アラート 8 件" in out and "停止した検知器 なし" in out
+    assert "アラート 9 件" in out and "停止した検知器 なし" in out
     lines = [ln for ln in out.splitlines() if ln[:4].isdigit()]  # 先頭が日付の行 = アラート
-    assert len(lines) == 8 and lines == sorted(lines, key=lambda s: s[:19])  # 時刻順
+    assert len(lines) == 9 and lines == sorted(lines, key=lambda s: s[:19])  # 時刻順
 
 
 def test_detect_pcap_json_is_one_valid_object_per_line(files, tmp_path) -> None:
     attack, _, bl = files
     code, out = run_detect(["pcap", str(attack), "-c", str(toml(tmp_path, bl)), "--json"])
     rows = [json.loads(ln) for ln in out.splitlines()]
-    assert code == 0 and len(rows) == 8 and {(r["detector"], r["kind"]) for r in rows} == EXPECTED
+    assert code == 0 and len(rows) == 9 and {(r["detector"], r["kind"]) for r in rows} == EXPECTED
     assert [r["ts_ns"] for r in rows] == sorted(r["ts_ns"] for r in rows)
     assert all(r["severity_name"] in ("LOW", "MEDIUM", "HIGH") for r in rows)
 
@@ -141,7 +141,7 @@ def test_detect_pcap_on_normal_traffic_finds_nothing(files, tmp_path) -> None:
 
 def test_detect_pcap_uses_the_config_thresholds_and_allowlist(files, tmp_path) -> None:
     attack, _, bl = files
-    cfg = toml(tmp_path, bl, '[detect]\nallowlist = ["203.0.113.9", "10.0.0.17"]\n[detect.dns]\nenabled = false')
+    cfg = toml(tmp_path, bl, '[detect]\nallowlist = ["203.0.113.9", "10.0.0.17"]\n[detect.dns]\nenabled = false\n[detect.dns_domain]\nenabled = false')
     code, out = run_detect(["pcap", str(attack), "-c", str(cfg), "--json"])
     assert {json.loads(ln)["detector"] for ln in out.splitlines()} == {"syn_flood", "bad_ip"} and code == 0
     cfg = toml(tmp_path, bl, "[detect.port_scan]\nmin_ports = 500\n")
@@ -214,7 +214,7 @@ NOW = (DAY0 + 3600) * NS
 def test_db_alerts_text_json_and_filters(stored) -> None:
     cfg, _ = stored
     code, out = run_db(["alerts", "--since", "2d"], cfg, NOW)
-    assert code == 0 and len(out.splitlines()) == 8 and "beacon/tcp" in out
+    assert code == 0 and len(out.splitlines()) == 9 and "beacon/tcp" in out
     code, out = run_db(["alerts", "--since", "2d", "--json", "--detector", "dns"], cfg, NOW)
     assert {json.loads(ln)["kind"] for ln in out.splitlines()} == {"nxdomain_burst", "odd_names"}
     code, out = run_db(["alerts", "--since", "2d", "--json", "--min-severity", "3"], cfg, NOW)
@@ -228,9 +228,103 @@ def test_db_alerts_text_json_and_filters(stored) -> None:
 def test_db_status_shows_the_alert_count_and_purge_removes_old_alerts(stored) -> None:
     cfg, _ = stored
     code, out = run_db(["status"], cfg, NOW)
-    assert code == 0 and "アラート: 8" in out
+    assert code == 0 and "アラート: 9" in out
     far = NOW + 400 * 86_400 * NS
     code, out = run_db(["purge", "--alerts-days", "365"], cfg, far)
     assert code == 0
     assert "アラート: 0" in run_db(["status"], cfg, far)[1]
     assert run_db(["alerts", "--since", "800d"], cfg, far)[1].strip() == ""
+
+
+# ---------------------------------------------------------------- detect eval / --snaplen
+def write_cases(d: Path, cases: list[dict]) -> Path:
+    p = d / "cases.json"
+    p.write_text(json.dumps({"cases": cases}))
+    return p
+
+
+def test_detect_eval_reproduces_the_known_results_and_scores_each_detector(files, tmp_path) -> None:
+    """合成の攻撃 6 種(Step 21 の dns_domain を足して 7 件)が全部見つかり、正常な通信では 0 件(Step 13 の基準)。評価コマンドがそれを数字で再現する。"""
+    attack, calm, bl = files
+    cases = write_cases(tmp_path, [
+        {"name": "攻撃", "file": str(attack), "expect": sorted(f"{d}/{k}" for d, k in EXPECTED)},
+        {"name": "正常", "file": str(calm), "expect": []}])
+    code, out = run_detect(["eval", str(cases), "-c", str(toml(tmp_path, bl)), "--strict", "--json"])
+    assert code == 0, out
+    res = json.loads(out)
+    assert (res["detected"], res["missed"], res["false_positive"]) == (7, 0, 0)
+    assert res["kinds"]["dns/odd_names"] == {"detected": 1, "missed": 0, "false_positive": 0, "precision": 1.0, "recall": 1.0}
+    assert [c["alerts"] for c in res["cases"]] == [9, 0]
+
+
+def test_detect_eval_text_reports_misses_and_false_positives_and_strict_fails(files, tmp_path) -> None:
+    attack, calm, bl = files
+    cases = write_cases(tmp_path, [
+        {"name": "期待しすぎ", "file": str(attack), "expect": ["dns/odd_names", "dns/never_happens"]},
+        {"name": "正常のはずが", "file": str(attack), "expect": []}])
+    code, out = run_detect(["eval", str(cases), "-c", str(toml(tmp_path, bl))])
+    assert code == 0  # --strict でなければ、結果を見せるだけ
+    assert "見逃し: dns/never_happens" in out and "誤検知: " in out and "NG" in out
+    assert "適合率" in out and "再現率" in out
+    code, _ = run_detect(["eval", str(cases), "-c", str(toml(tmp_path, bl)), "--strict"])
+    assert code == 1
+
+
+def test_detect_eval_rejects_bad_manifests_and_missing_files(files, tmp_path) -> None:
+    attack, _, bl = files
+    bad = [
+        "not json", '{"cases": []}', '{"cases": [{"file": "a.pcap", "extra": 1}]}', '{"cases": [{"file": "a.pcap", "expect": ["no-slash"]}]}',
+        '{"cases": [{"file": "a.pcap", "expect": [1]}]}', '[]']
+    for text in bad:
+        p = tmp_path / "bad.json"
+        p.write_text(text)
+        code = detect_cmd.main(["eval", str(p)], env={}, out=io.StringIO())
+        assert code == detect_cmd.EX_CONFIG, text
+    assert detect_cmd.main(["eval", str(tmp_path / "none.json")], env={}, out=io.StringIO()) == 2
+    p = write_cases(tmp_path, [{"file": "missing.pcapng", "expect": []}])
+    assert detect_cmd.main(["eval", str(p), "-c", str(toml(tmp_path, bl))], env={}, out=io.StringIO()) == detect_cmd.EX_CONFIG
+
+
+def test_detect_pcap_snaplen_replays_the_capture_cut_short_and_warns_that_detection_is_blind(tmp_path) -> None:
+    """全長で録った長い DNS 名の pcap を --snaplen 256 で流すと、取り逃す。それを警告で知らせる(Step 15)。"""
+    from detect_traffic import Day
+    from test_detect_dns import long_tunnel_name
+
+    from netsentinel.loadtest.frames import ip4
+
+    day = Day(7)
+    for i in range(40):
+        day.dns(1 + i * 0.5, ip4(0x0A000510), long_tunnel_name(day.rnd, 250))
+    path = tmp_path / "tunnel.pcapng"
+    with PcapNgWriter(path) as w:
+        for f in day.frames():
+            w.write(f)
+    cfg = tmp_path / "c.toml"
+    cfg.write_text('[logging]\nlevel = "ERROR"\n')
+    code, full = run_detect(["pcap", str(path), "-c", str(cfg)])
+    assert code == 0 and "dns/odd_names" in full and "警告" not in full
+    code, cut = run_detect(["pcap", str(path), "-c", str(cfg), "--snaplen", "256"])
+    assert code == 0 and "dns/odd_names" not in cut
+    assert "警告: キャプチャが短くて読めなかった入力があります(dns 40 件)" in cut
+    code, wide = run_detect(["pcap", str(path), "-c", str(cfg), "--snaplen", "2048"])
+    assert "dns/odd_names" in wide and "警告" not in wide
+    assert detect_cmd.main(["pcap", str(path), "--snaplen", "5"], env={}, out=io.StringIO()) == detect_cmd.EX_CONFIG
+
+
+def test_detect_eval_scores_the_behavior_detectors_and_the_config_threshold_applies(files, tmp_path) -> None:
+    """Step 17 の検知も、評価コマンドで数字になる。しきい値は設定ファイル([detect.volume])で変えられる。"""
+    _, calm, bl = files
+    pcap = tmp_path / "behavior.pcapng"
+    with PcapNgWriter(pcap) as w:
+        for f in full_day(attacks=False, behavior=True):
+            w.write(f)
+    want = ["fanout/many_peers", "conn_fail/repeated_short", "volume/high_upload", "odd_packets/odd_tcp_flags", "odd_packets/udp_scan"]
+    cases = write_cases(tmp_path, [{"name": "挙動の攻撃", "file": str(pcap), "expect": want}, {"name": "正常", "file": str(calm), "expect": []}])
+    cfg = toml(tmp_path, bl, extra="[detect.volume]\nmin_bytes_out = 4000000\n")
+    code, out = run_detect(["eval", str(cases), "-c", str(cfg), "--strict", "--json"])
+    assert code == 0, out
+    res = json.loads(out)
+    assert (res["detected"], res["missed"], res["false_positive"]) == (5, 0, 0)
+    assert [c["alerts"] for c in res["cases"]] == [5, 0]
+    code, out = run_detect(["eval", str(cases), "-c", str(toml(tmp_path, bl)), "--json"])  # 既定のしきい値(2 GiB)では、送信量だけが見逃しになる
+    assert json.loads(out)["kinds"]["volume/high_upload"]["missed"] == 1

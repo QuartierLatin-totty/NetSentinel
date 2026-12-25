@@ -33,7 +33,7 @@ ALLOWED: dict[str, set[str]] = {
     "storage": {"core"},  # 保存層。Repository の実装(メモリ / SQLite / PostgreSQL)・書き込み・保存期間。解析・IPC は知らない
     "api": {"core", "config"},  # 読み取り専用の API(REST + WebSocket)。解析・保存の実装は知らない(Protocol と、Service が渡す関数だけ)
     "service": {"core", "api", "analysis", "bpf", "config", "detect", "flow", "ipc", "pcap", "pipeline", "response", "stats", "storage"},  # 常駐サービスの組み立て(Composition Root)。capture / cli は知らない
-    "loadtest": {"core", "detect", "flow", "pipeline", "service", "stats"},  # 負荷試験の道具(合成トラフィックと測定)。解析の実装は service.monitor 経由で使う。capture / ipc / storage は知らない
+    "loadtest": {"config", "core", "detect", "flow", "pipeline", "service", "stats"},  # 負荷試験の道具(合成トラフィックと測定)。解析の実装は service.monitor 経由で使う(設定のプロファイルを測るので config は読む。Step 23)。capture / ipc / storage は知らない
     "cli": {"core", "api", "loadtest", "analysis", "bpf", "config", "detect", "flow", "ipc", "pcap", "pipeline", "response", "service", "stats", "storage"},  # core 側プロセスの組み立て(Composition Root)。capture は使わない
 }
 

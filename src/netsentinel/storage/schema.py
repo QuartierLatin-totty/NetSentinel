@@ -159,6 +159,78 @@ def _v3(d: Dialect) -> list[str]:
     ]
 
 
+def _v4(d: Dialect) -> list[str]:
+    """アラートの信頼度と対象(Step 16)。既存の行は「中」「対象なし」として読める(既定値)。適用済みの migration は書き換えない。"""
+    return [
+        "ALTER TABLE alerts ADD COLUMN confidence SMALLINT NOT NULL DEFAULT 2",
+        "ALTER TABLE alerts ADD COLUMN subject TEXT NOT NULL DEFAULT ''",
+    ]
+
+
+def _v5(d: Dialect) -> list[str]:
+    """「初めて」の記録と、ホストごとの 1 時間の要約(Step 18)。どちらも、再起動をまたいで「初めて」「普段」を覚えておくための表。"""
+    big = d.big
+    return [
+        f"""CREATE TABLE seen_entries (
+    host TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    first_ns {big} NOT NULL,
+    last_ns {big} NOT NULL,
+    PRIMARY KEY (host, kind, value)
+)""",
+        "CREATE INDEX idx_seen_last ON seen_entries (last_ns)",
+        f"""CREATE TABLE host_hours (
+    host TEXT NOT NULL,
+    hour_s {big} NOT NULL,
+    ext_out {big} NOT NULL,
+    peers INTEGER NOT NULL,
+    PRIMARY KEY (host, hour_s)
+)""",
+        "CREATE INDEX idx_hours_hour ON host_hours (hour_s)",
+    ]
+
+
+def _v6(d: Dialect) -> list[str]:
+    """TLS クライアントの記録(Step 20): (ホスト, JA4, SNI, 宛先)ごとの初回・最終・回数。SNI は閲覧の傾向が分かる情報なので、
+    保存期間(retention.history_days)と保存の無効化(storage.store_history)は、Step 18 の履歴と同じ設定で効く。"""
+    big = d.big
+    return [
+        f"""CREATE TABLE tls_seen (
+    host TEXT NOT NULL,
+    ja4 TEXT NOT NULL,
+    sni TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    first_ns {big} NOT NULL,
+    last_ns {big} NOT NULL,
+    cnt {big} NOT NULL,
+    PRIMARY KEY (host, ja4, sni, dst)
+)""",
+        "CREATE INDEX idx_tls_last ON tls_seen (last_ns)",
+        "CREATE INDEX idx_tls_ja4 ON tls_seen (ja4, last_ns)",
+    ]
+
+
+def _v7(d: Dialect) -> list[str]:
+    """誤検知の抑止の規則(Step 22): 人が CLI で作る、期限つきの規則。終わらせた規則も、期限を now にして残す(あとから見られる)。"""
+    big = d.big
+    return [
+        f"""CREATE TABLE suppressions (
+    id {d.pk},
+    created_ns {big} NOT NULL,
+    expires_ns {big} NOT NULL,
+    detector TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT '',
+    src TEXT NOT NULL DEFAULT '',
+    dst TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT ''
+)""",
+        "CREATE INDEX idx_suppress_expires ON suppressions (expires_ns)",
+    ]
+
+
 @dataclass(frozen=True, slots=True)
 class Migration:
     version: int
@@ -173,7 +245,7 @@ class Migration:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-MIGRATIONS: tuple[Migration, ...] = (Migration(1, "initial", _v1), Migration(2, "alerts", _v2), Migration(3, "response", _v3))
+MIGRATIONS: tuple[Migration, ...] = (Migration(1, "initial", _v1), Migration(2, "alerts", _v2), Migration(3, "response", _v3), Migration(4, "alert_evidence", _v4), Migration(5, "history", _v5), Migration(6, "tls_clients", _v6), Migration(7, "suppressions", _v7))
 LATEST_VERSION = MIGRATIONS[-1].version
 assert [m.version for m in MIGRATIONS] == list(range(1, LATEST_VERSION + 1))
 

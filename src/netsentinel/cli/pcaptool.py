@@ -15,6 +15,9 @@
     # DNS の問い合わせ・応答だけを表示
     python -m netsentinel.cli.pcaptool dns capture.pcap
 
+    # TLS の ClientHello(SNI・ALPN・版)を一覧表示。読めなかったものも理由つきで表示する
+    python -m netsentinel.cli.pcaptool tls capture.pcap
+
     # フロー(通信の流れ)単位にまとめて表示。どのくらいの量が・誰と・どう終わったか
     python -m netsentinel.cli.pcaptool flows capture.pcap --sort bytes -n 20
 
@@ -28,6 +31,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import logging
 import os
 import signal
@@ -37,11 +41,11 @@ from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
 
-from netsentinel.analysis import dissect, hexdump, parse_dns, summarize
+from netsentinel.analysis import TlsEventSource, dissect, hexdump, parse_dns, summarize
 from netsentinel.analysis.describe import describe_packet, format_dns, format_summary, format_time, proto_name
 from netsentinel.bpf import FrameFilter
 from netsentinel.core.errors import AgentError, DnsError, FilterError, IpcError, NetSentinelError, PcapError
-from netsentinel.core.models import FrameBatch
+from netsentinel.core.models import TLS_OK, TLS_STATUS_NAMES, FrameBatch, TlsEvent
 from netsentinel.core.models import Direction, FlowRecord
 from netsentinel.core.models.packet import F_LATER_FRAGMENT, PROTO_TCP, PROTO_UDP
 from netsentinel.flow import FlowConfig, FlowTable, ListExporter
@@ -104,6 +108,12 @@ def build_parser() -> argparse.ArgumentParser:
     dns.add_argument("file", type=Path)
     dns.add_argument("-n", "--count", type=int, default=None, help="表示するメッセージ数の上限")
     dns.set_defaults(func=cmd_dns)
+
+    tls = sub.add_parser("tls", help="TLS の ClientHello(SNI・ALPN・版・暗号スイート数)を一覧表示する(読めなかったものも理由つきで)")
+    tls.add_argument("file", type=Path)
+    tls.add_argument("-n", "--count", type=int, default=None, help="表示する件数の上限")
+    tls.add_argument("--ok-only", action="store_true", help="読めたものだけ表示する")
+    tls.set_defaults(func=cmd_tls)
 
     flows = sub.add_parser("flows", help="フロー(5-tuple ごとの通信の流れ)にまとめて表示する")
     flows.add_argument("file", type=Path)
@@ -278,6 +288,79 @@ def cmd_dns(args: argparse.Namespace) -> int:
         print(f"    TCP 上の DNS {skipped_tcp} パケットは未対応(TCP の再構築が必要)", file=sys.stderr)
     if undecodable:
         print(f"    DNS として読めなかったもの {undecodable} 件", file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------- tls
+
+_TLS_VERSIONS = {0x0304: "1.3", 0x0303: "1.2", 0x0302: "1.1", 0x0301: "1.0", 0x0300: "SSL3"}
+TLS_BATCH = 256
+
+
+def _is_grease(v: int) -> bool:
+    return (v & 0x0F0F) == 0x0A0A and (v >> 8) == (v & 0xFF)
+
+
+def _addr(raw: bytes) -> str:
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return raw.hex()
+
+
+def format_tls_event(e: TlsEvent) -> str:
+    head = f"{format_time(e.ts_ns)} {_endpoint(_addr(e.src), e.sport)} > {_endpoint(_addr(e.dst), e.dport)}"
+    h = e.hello
+    if e.status != TLS_OK or h is None:
+        return f"{head}  ClientHello を読めませんでした: {TLS_STATUS_NAMES.get(e.status, e.status)}"
+    real = [v for v in h.versions if not _is_grease(v)]
+    ver = _TLS_VERSIONS.get(max(real) if real else h.version, f"0x{max(real) if real else h.version:04x}")
+    parts = [f"TLS {ver}", f"ja4={e.ja4}", f"sni={h.sni or '-'}", f"alpn={','.join(h.alpn) or '-'}",
+             f"ciphers={len([c for c in h.ciphers if not _is_grease(c)])}", f"ext={len(h.extensions)}"]
+    if h.ech:
+        parts.append("ech")
+    if e.segments > 1:
+        parts.append(f"{e.segments}セグメント")
+    if h.issues:
+        parts.append("注意: " + "; ".join(h.issues))
+    return f"{head}  " + " ".join(parts)
+
+
+def cmd_tls(args: argparse.Namespace) -> int:
+    source = TlsEventSource()
+    shown = 0
+    done = False
+
+    def emit(events: tuple[TlsEvent, ...]) -> bool:
+        nonlocal shown
+        for e in events:
+            if args.ok_only and e.status != TLS_OK:
+                continue
+            print(format_tls_event(e))
+            shown += 1
+            if args.count is not None and shown >= args.count:
+                return True
+        return False
+
+    with PcapReader(args.file) as reader:
+        frames: list = []
+        for frame in reader:
+            frames.append(frame)
+            if len(frames) >= TLS_BATCH:
+                done = emit(source.events(frames, [summarize(f) for f in frames]))
+                frames = []
+                if done:
+                    break
+        if not done and frames:
+            done = emit(source.events(frames, [summarize(f) for f in frames]))
+    if not done:
+        emit(source.finish())  # 続きが来なかったもの
+    c = source.counters
+    print(f"--- ClientHello {c.ok} 件を読みました(うち {c.reassembled} 件は分割を並べ直したもの)", file=sys.stderr)
+    lost = [(n, getattr(c, n)) for n in ("truncated", "undecodable", "too_large", "incomplete", "dropped_full", "dropped_ooo") if getattr(c, n)]
+    if lost:
+        print("    読めなかったもの: " + ", ".join(f"{n} {v}" for n, v in lost)
+              + (" (truncated は録画の snaplen が小さいためです)" if c.truncated else ""), file=sys.stderr)
     return 0
 
 

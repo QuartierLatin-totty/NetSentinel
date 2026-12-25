@@ -626,10 +626,10 @@ def test_cutoffs_and_zero_means_keep_forever() -> None:
     now = 1000 * DAY
     c = cutoffs(RetentionPolicy(flows_days=30, traffic_days=365, events_days=180), now)
     assert c == {"flows": now - 30 * DAY, "traffic": now - 365 * DAY, "events": now - 180 * DAY, "alerts": now - 365 * DAY, "response": now - 365 * DAY,
-                 "runs": now - 180 * DAY}
+                 "history": now - 90 * DAY, "runs": now - 180 * DAY}
     c = cutoffs(RetentionPolicy(flows_days=0, traffic_days=7, events_days=10), now)
     assert c["flows"] is None and c["runs"] is None and c["traffic"] == now - 7 * DAY
-    assert cutoffs(RetentionPolicy(0, 0, 0, 0, 0), now) == dict.fromkeys(("flows", "traffic", "events", "alerts", "response", "runs"))
+    assert cutoffs(RetentionPolicy(0, 0, 0, 0, 0, 0), now) == dict.fromkeys(("flows", "traffic", "events", "alerts", "response", "history", "runs"))
     with pytest.raises(ValueError):
         RetentionPolicy(flows_days=-1)
 
@@ -673,14 +673,14 @@ def test_purge_twice_is_a_noop() -> None:
     now = 1000 * DAY
     repo, _, _ = populated(now)
     purge(repo, RetentionPolicy(30, 365, 180), now)
-    assert purge(repo, RetentionPolicy(30, 365, 180), now) == PurgeResult(batches=6)  # 種類ごとに 1 回ずつ確認するだけ
+    assert purge(repo, RetentionPolicy(30, 365, 180), now) == PurgeResult(batches=7)  # 種類ごとに 1 回ずつ確認するだけ
 
 
 def test_purge_with_keep_forever_deletes_nothing() -> None:
     now = 1000 * DAY
     repo, _, _ = populated(now)
     before = repo.counts()
-    assert purge(repo, RetentionPolicy(0, 0, 0, 0, 0), now) == PurgeResult()
+    assert purge(repo, RetentionPolicy(0, 0, 0, 0, 0, 0), now) == PurgeResult()
     assert repo.counts() == before
 
 

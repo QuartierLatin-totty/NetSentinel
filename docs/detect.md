@@ -1,4 +1,4 @@
-# 検知(Step 13)
+# 検知(Step 13・16・17・18・19・20・21)
 
 ```
  AnalysisSink ──on_packets──▶ ┐                              ┌─▶ 保存(alerts テーブル)  … StorageWriter.add_alert
@@ -8,7 +8,14 @@
                                   ├ syn_flood  (パケット)
                                   ├ dns        (パケット / UDP 53)
                                   ├ beacon     (フロー)
-                                  └ bad_ip     (パケット + 一覧ファイル)
+                                  ├ bad_ip     (パケット + 一覧ファイル)
+                                  ├ fanout / conn_fail / volume  (内部ホストごとの集計 + フロー)   … Step 17
+                                  ├ long_conn  (フロー・既定は無効)                                … Step 17
+                                  ├ odd_packets (パケット)                                          … Step 17
+                                  ├ ja4        (TLS の ClientHello を 1 回だけ読んだ TlsEvent)       … Step 19・20(docs/tls.md)
+                                  ├ dns_domain (DNS の問い合わせ・NXDOMAIN: トンネル・DGA)           … Step 21
+                                  ├ dns_server (DNS の問い合わせ + TLS: 想定外のサーバー・DoT・DoH)  … Step 21
+                                  └ bad_name   (DNS の問い合わせ + TLS の SNI + 一覧ファイル)         … Step 21
 ```
 
 **検知は読み取り専用**です。通信を止めたり、何かを送ったりはしません(止める処理は Step 14 の Response で、別プロセス・既定無効)。
@@ -18,15 +25,35 @@
 
 ## 基盤
 
-- **Alert**(`core/models/alert.py`): `ts_ns`(その通信の時刻。時計ではなく**パケット / フローの時刻**)、`detector`、`kind`、`severity`(LOW=1 / MEDIUM=2 / HIGH=3)、`src`、`dst`、`message`(日本語の理由)、`details`(根拠の辞書)。
+- **Alert**(`core/models/alert.py`): `ts_ns`(その通信の時刻。時計ではなく**パケット / フローの時刻**)、`detector`、`kind`、`severity`(LOW=1 / MEDIUM=2 / HIGH=3)、`src`、`dst`、`message`(日本語の理由)、`details`(根拠の辞書)、`confidence`(確信度。LOW=1 / MEDIUM=2 / HIGH=3)、`subject`(何についての検知か。ドメイン名など。無ければ空)。
 - **DetectionEngine**: `PacketConsumer` と `FlowExporter` を兼ねる。Monitor が他の消費者と同じ lock の中で呼ぶ(検知器は 1 スレッドからしか呼ばれない)。
   終了時は、フロー表を閉じたあとに閉じる(終了で吐き出されるフローも検知に届く)。
-- **重複の抑制**: `(検知器, 種類, 送信元, 宛先)` が同じアラートは、検知器ごとの `cooldown_s` の間 1 回だけ。抑制した数は次のアラートの `details.suppressed` に載る。
+- **重複の抑制**: `(検知器, 種類, 送信元, 宛先, 対象)` が同じアラートは、検知器ごとの `cooldown_s` の間 1 回だけ。抑制した数は次のアラートの `details.suppressed` に載る。
   **重大度が上がったときは cooldown 中でも出す**(例: ポートスキャン 15 ポートで MEDIUM、60 ポートで HIGH)。多数の相手を順に調べるスキャンは、相手ごとではなく送信元ごとに 1 件(`key_by_dst = False`)。
 - **許可リスト**(`[detect] allowlist`): 送信元か宛先が一致するアラートは出さない(数だけ `suppressed_allowlist` に数える)。自分の脆弱性スキャナ・監視ツール用。
 - **検知器の隔離**: 検知器の例外は検知器ごとに捕まえて数える。**連続 5 回失敗した検知器は外し**、健全性に `detect:<名前>` として出す(「見えていない」ことに気づけるように)。取り込みは止まらない。
 - **メモリは有限**: すべての検知器の状態(送信元・宛先・名前・組)に上限があり、送信元を偽って増やされても増えない。冷却用の表・直近のアラートも上限つき。
 - **内部 / 外部**: `[detect] home_nets`(空ならプライベートアドレス全般 = RFC 1918・リンクローカル・ULA 等)。
+
+### 重大度・確信度・根拠(Step 16)
+
+- **重大度(severity)** は「当たっていたときの影響の大きさ」、**確信度(confidence)** は「しきい値を、どれだけ超えていたか」。確率ではない。
+  `confidence_for(観測値, しきい値)`: 4 倍以上 = HIGH、2 倍以上 = MEDIUM、それ未満 = LOW(ビーコンだけは、間隔の揃い方と回数で決める。bad_ip は、実際の通信(接続の向き)が分かれば HIGH)。
+  重大度と確信度を分けるのは、「影響は大きいが確信は低い」(要確認)と「影響は小さいが確信は高い」(放置してよい)を見分けるため。
+- **標準の根拠**(`core.models.evidence(...)` で `details` に入れる。値が無いキーは入れない): `observed`(観測値)、`threshold`(しきい値)、`unit`(単位)、`window_s`(見た時間幅)、
+  `features`(判断に使った特徴)、`baseline`(いつもの値。Step 18 以降)、`sample`(短い実例)。従来のキー(`ports`、`names` など)は、そのまま残してある。
+- **対象(subject)**: 同じ送信元が別のドメインについて検知したとき、重複の抑制で 1 件にまとめてしまわないための 1 つ。DB には v4(`alerts.confidence`、`alerts.subject`。既存の行は MEDIUM / 空として読める)。
+- **画面**: アラートに「確信度 高 ・ 対象 … ・ 観測 120 SYN/秒 / 基準 50 SYN/秒 ・ 10 秒の間」を 1 行で出す(textContent のみ)。
+- **新しい検知は、自動対処につながらない**: `response/decide.py` は、ルールに無い検知器を SKIP_NO_RULE にする。検知・判断・遮断の責務は分けたまま。
+
+### 共通の入力と集計(Step 16)
+
+- **DnsEvent**(`core/models/dns_event.py`): UDP の DNS 1 パケットを**1 回だけ**読んだ結果(送信元・宛先・ポート・応答か・rcode・先頭の質問名・snaplen で切れていたか・状態)。
+  `analysis.DnsEventSource` が作り、`DnsStats` と DNS の検知器が同じものを共有する(Monitor が 1 つ作って両方に渡す。最後の 1 束だけ覚えていて、同じ束なら前の結果を返す)。
+  共有しなくても結果は同じ(単独で使うときは、それぞれが自分用を作る)。検知器は `wants_events` / `on_events(events)`、エンジンは `on_events()` で受ける。
+- **FeatureAggregator**(`detect/aggregate.py`): 内部ホストごとに、10 秒 × 60 区間(10 分)の通信量(入り・出)、接続の試行(外向きの SYN)、失敗(受けた RST)、外部の相手・宛先ポートの種類を数える。
+  集計そのものはアラートを出さない(Step 17 の検知器が `features(host)` を読む)。上限: ホスト 1,024、区間ごとの種類 256、全体の種類 50,000(Step 23 で 100,000 から下げた。超えたら「以上」として、`overflow_*` に数える)。
+  足し算と上限つきの和集合だけなので `merge()` で合成できる(並列化の準備)。Step 17 で、検知エンジンに接続した(使う検知器が有効なときだけ作る)。
 
 ## 検知器
 
@@ -35,10 +62,92 @@
 | `port_scan` | フロー: 応答のない TCP の「探り」(途中からでなく、ペイロード無し・10 パケット以下) | 60 秒に、同じ相手の違うポート 15 個以上(`vertical`)/ 同じポートを違う相手 15 台以上(`horizontal`) | 4 倍で HIGH、それ未満 MEDIUM |
 | `syn_flood` | パケット: 純粋な SYN(`flags & 0x17 == 0x02`)の宛先ごとの毎秒の数 | 毎秒 200 以上が 3 秒続く。ひとつの送信元が多数のポートへ送るもの(= スキャン)は除く | 送信元 50 以上、または SYN/ACK の割合 50% 未満で HIGH |
 | `dns` | パケット: UDP/53 | `nxdomain_burst`: 60 秒に NXDOMAIN 40 回以上(半分以上が違う名前)/ `odd_names`: 長い(120 文字超)またはランダムに見える長いラベル(40 文字以上・エントロピー 3.5 以上・ハイフンが少ない)が 10 回以上 / `query_flood`: 毎秒 200 以上が 3 秒続く | odd_names は 3 倍で HIGH |
-| `beacon` | フロー: 内部 → 外部の同じ (アドレス, ポート, プロトコル) | 接続 10 回以上・間隔 10〜3600 秒・間隔のばらつき(MAD / 中央値)15% 以下。DNS・NTP・mDNS・DHCP・SSDP のポートは除外 | ばらつきが基準の 1/3 以下で MEDIUM、それ以外 LOW |
+| `beacon` | フロー: 内部 → 外部の同じ (アドレス, ポート, プロトコル) | 接続 10 回以上・間隔 10〜3600 秒・間隔のばらつき(MAD / 中央値)15% 以下。DNS・NTP・mDNS・DHCP・SSDP のポートは除外。Step 21: 送信バイト数もそろっていれば確信度 +1 段。TLS の SNI ごとの組(`tcp_sni`: 2 つ以上のアドレスにわたるとき) | ばらつきが基準の 1/3 以下で MEDIUM、それ以外 LOW |
 | `bad_ip` | パケット: 一覧ファイルのアドレス(IP / CIDR)との通信 | 一致したら。同じアドレスは 1 分に 1 回まで報告 | `outbound`(内部から始めた)HIGH / `inbound` LOW / `contact`(向きが分からない)MEDIUM |
+| `ja4` | TLS: ClientHello から作った JA4(Step 20。`docs/tls.md`) | `ja4_new`(学習後の初めての JA4)/ `ja4_diverse`(1 時間に 8 種類以上)/ `ja4_known`(自分の一覧)/ `legacy_tls`(TLS 1.1 以下だけ) | LOW(`ja4_known` は MEDIUM)。確信度も低め。自動の対応なし |
+| `dns_domain` | DNS: UDP/53 の問い合わせ・NXDOMAIN の応答(Step 21) | `dns_tunnel`: 同じ登録ドメインの違う名前が 300 秒に 50 種類以上・合計 1000 文字以上で、半数以上がランダムに見える(または TXT / NULL が大半で 20 種類以上)/ `dga_suspect`: 600 秒に、存在しないランダムに見えるドメイン 8 種類以上で、存在しなかったドメインの 60% 以上 | MEDIUM(3 倍で HIGH)。学習後に初めてのドメインなら確信度 +1 段。自動の対応なし |
+| `dns_server` | DNS の問い合わせ + TLS(Step 21) | `dns_server_new`(学習後の初めての外部 DNS サーバー)/ `dns_server_unexpected`(`expected_servers` に無い相手)/ `dot_use`(外部への 853/tcp)/ `doh_use`(既知の DoH 事業者の SNI) | LOW(`unexpected` は MEDIUM)。自動の対応なし |
+| `bad_name` | DNS の問い合わせ + TLS の SNI + 自分の一覧ファイル(Step 21) | `bad_domain_query`(一覧の名前とその配下を問い合わせた)/ `bad_sni`(その名前へ TLS 接続をはじめた)。`files` が空なら何もしない | 問い合わせ MEDIUM / SNI HIGH(ECH のときは MEDIUM)。自動の対応なし |
 
 既定値は **家庭の LAN で誤検知が出にくい側**に倒してあります(見逃しより、毎日の誤警報でアラートを見なくなる方が、監視としては危険)。
+
+## 挙動による検知(Step 17)
+
+payload を見なくても分かる「多すぎる・失敗が多い・長すぎる・形がおかしい」を見る。すべて `[detect.<名前>]` でしきい値を変えられ、`netsentinel detect eval` で評価できる。
+**どれも自動対処の対象ではない**(`response/decide.py` にルールが無い検知器は SKIP_NO_RULE。遮断につなぐには、利用者が Step 14 のルールを足す必要がある)。
+
+| 検知器 | 種類(kind) | 条件(既定) | 見るもの |
+|---|---|---|---|
+| `fanout` | `many_peers` | 内部ホスト 1 台が、約 60 秒に **300 台以上の違う外部アドレス**と通信(成功した通信も数える) | 集計(相手の種類) |
+| `conn_fail` | `rejected` | 約 60 秒に RST を 50 個以上受け取り、かつ外向きの SYN の 50% 以上 | 集計(RST・SYN) |
+| `conn_fail` | `repeated_short` | 同じ相手の同じポート(21 / 22 / 23 / 445 / 3389 / 5900)へ、10 秒以内に終わる応答のある TCP 接続が **120 秒に 20 回以上**(総当たりの疑い。**認証の成否は暗号化で分からない**) | フロー(subject = `22/tcp`) |
+| `volume` | `high_upload` | 外部への送信が約 10 分に **2 GiB 以上**(LAN の中は数えない) | 集計(外部への送信量)。送っている最中に出る |
+| `long_conn` | `long_lived` | 内部 ↔ 外部の通信が 4 時間以上(30 分ごとに判定)。**既定は無効**・重大度も確信度も LOW | フロー |
+| `odd_packets` | `odd_tcp_flags` | NULL / XMAS(FIN+PSH+URG)/ SYN+FIN / SYN+RST のパケットが、同じ送信元から 60 秒に 5 個以上 | パケット |
+| `odd_packets` | `udp_scan` | 同じ機器から同じ相手へ「ポートに到達できない」の ICMP(v4: type 3 code 3、v6: type 1 code 4)が 60 秒に 30 個以上(アラートの送信元 = スキャンした側) | パケット |
+
+- **重大度**は 1 つ上の段階(しきい値の 3 倍以上)で MEDIUM → HIGH(`long_conn` は常に LOW)。**確信度**は `confidence_for`(しきい値の倍率: 2 倍で MEDIUM、4 倍で HIGH)。
+- **集計の調べ方**: エンジンが `FeatureAggregator`(Step 16)にパケットを足し込み、**5 秒ごと**(`[detect.aggregate] eval_interval_s`。パケットの時刻で数える)と終了時に、
+  その間に数字が変わったホストだけを検知器に渡す。検知器は、まず「窓全体の合計(O(1))」でしきい値に届かないホストを除き、届きそうなものだけを詳しく調べる。窓は 10 秒の区間に切り上げる(60 秒 = 6 区間)。
+  使う検知器(`fanout` / `conn_fail` / `volume`)がすべて無効なら、集計そのものを持たない。
+- **外部 / 内部**: `[detect] home_nets`(空ならプライベートアドレス全般)。`fanout` の相手と `volume` の量は、**内部でない相手とのものだけ**を数える(NAS へのバックアップなど LAN の中の通信は除く)。
+- **状態は上限つき**: ホスト 1,024・区間ごとの相手 256・全体の種類 10 万(Step 16)、`conn_fail` の組 `max_keys`、`odd_packets` の送信元 `max_sources`、`long_conn` のフロー `max_flows`。超えても、メモリは増えない(上限を超えた相手の数は「以上」)。
+- **誤検知の注意**: `fanout` はブラウザの閲覧や P2P(BitTorrent)でも増える。`volume` はクラウドへのバックアップ・動画のアップロードでも超える(既定は大きめ。普段の量との比較は Step 18)。`conn_fail` の `rejected` は壊れたクライアントでも出る。
+  `repeated_short` は、スクリプトで SSH を何度も短く実行する運用(構成管理ツールなど)でも出るので、許可リストに入れる。`odd_packets` は、壊れた機器でも出うる。
+- **見えないもの**: 応答の無い接続の失敗(無応答のタイムアウト)は `rejected` に数えない(拒否 = RST だけ)。無応答の探りは `port_scan`(フロー)の仕事。`long_conn` は 30 分刻みの判定。
+- **評価**: 合成の攻撃 5 種(大量接続・SSH 総当たり・大量送信・NULL スキャン・UDP スキャン)を、本物のフレームで流して全部見つかり、ふつうの通信 25 分(乱数 3 通り)では 0 件(`tests/unit/test_detect_integration.py`、`detect eval`)。
+
+## 「初めて」と基準線(Step 18)
+
+機器ごとの「初めて」と「普段」を覚えて、**他の検知の根拠**に使い、さらに**そのホスト自身の普段から大きく外れた**ときだけ知らせる。
+どちらも、フローの終了(`FlowRecord`)と DNS の応答だけから作る。**パケットごとの処理は増えない**(費用は `docs/performance.md` 3.8)。
+
+### 「初めて」の記録(`[detect.history]`)
+
+内部ホストごとに、次の種類を(`ja4` と `tls` は Step 20、`dnssrv` と `dns` は Step 21 で追加。`docs/tls.md`)、**初めて見た時刻・最後に見た時刻**つきで覚える。DB に保存する(`seen_entries`)ので、**再起動しても「初めて」が大量に出ない**。
+
+| 種類 | 値 | 記録する条件 |
+|---|---|---|
+| `host` | (なし) | そのホストのフローを初めて見た時刻。**学習の起点** |
+| `ja4` / `tls` | JA4 / (なし) | 読めた ClientHello の JA4 と、そのホストの TLS を初めて見た時刻(JA4 の学習の起点)。内部 → 外部だけ |
+| `peer` | 外部の相手の IP | 内部が始めた、**相手が応答した**フロー |
+| `port` | `443/tcp` など | 同上(接続先のポート) |
+| `name` | 登録ドメイン(`example.com`) | DNS の**成功した応答**(NOERROR)。NXDOMAIN の洪水(DGA)で記録が埋まらないように |
+| `dnssrv` / `dns` | 外部の DNS サーバーの IP / (なし) | 内部ホストが外部の DNS サーバー(宛先ポート 53)に出した問い合わせ(Step 21)と、そのホストの外部への DNS を初めて見た時刻(`dnssrv` の学習の起点。古い DB から上げた直後に「初めて」を乱発しない) |
+
+- **記録しないもの**: 応答の無い接続(スキャンの相手で埋まらない)、**外から来た**接続の相手(スキャンしてきた相手が、スキャン中に「知っている相手」になってしまうため)、LAN の中どうし、マルチキャスト / ブロードキャスト、TCP / UDP 以外。
+- **このフロー自身では「知っている」にならない**: 検知器を先に動かし、そのあとで記録する(その接続で出たアラートに、「初めての相手」と付けられる)。
+- 名前は、公開サフィックス一覧を持たないので、登録ドメインは「最後の 2 つのラベル(`co.jp` のような一般的な 2 階層は 3 つ)」で近似する。
+- **学習期間**: ホストを初めて見てから `learning_hours`(既定 48 時間)は「学習中」。学習中は、「初めて」を根拠にも、基準線の検知にも使わない(最初の日は、何もかも初めてなので)。画面の「アラート」のタイルに、学習中のホスト数と残り時間が出る(API では `alerts.history`)。
+- **上限**: メモリは `max_entries`(既定 5 万件。1 件あたり約 0.4 KB で、上限いっぱいで約 20 MB)、1 ホストは `max_per_host`。上限を超えたら、**最後に見た時刻が古いものから忘れる**。1 ホストの上限に達したホストは、新しい記録を増やさず、「初めて」とも判定しない(`unknown`)。保存待ちの一覧も、同じ上限。
+- **保存**: 新しい記録と、最後に見た時刻が 1 時間以上進んだ記録だけを、60 秒ごと(と終了時)に書く(`StorageWriter` の別キュー。DB が遅くても、取り込みは止まらない)。起動時に、最後に見た時刻が新しい順に上限まで読み込む。DB の保存期間は `[storage.retention] history_days`(既定 90 日。0 = 消さない)。`[storage] store_history = false` で保存しない(再起動のたびに学習をやり直す)。
+
+### 他の検知の根拠に使う(単独では通知しない)
+
+内部ホスト → 外部の相手のアラート(`beacon`・`bad_ip`・`conn_fail` など。相手が 1 つに決まるもの)に、`details.novelty` を付ける。
+**アラートを新しく作ることはしない**(初めての相手は日常的に多いので、単独では通知しない)。
+
+| `novelty` | 意味 | 確信度 |
+|---|---|---|
+| `new_peer` | 学習を終えたホストにとって、初めての相手 | **1 段上げる**(`novelty_boost = false` で、根拠を付けるだけにできる。重大度は変えない) |
+| `known_peer` | 以前にも接続した相手 | 変えない |
+| (付かない) | 学習中・記録が上限に達していて判断できない・外から来た・LAN の中 | 変えない |
+
+画面の「内容」に「初めての相手」「以前にも接続した相手」と出る。
+
+### 基準線からの逸脱(`baseline` 検知器、`[detect.baseline]`)
+
+ホストごとに、**1 時間ごと**の「外部への送信バイト数」と「接続した外部アドレスの数」を覚える(`host_hours`。直近 `window_hours`(既定 168 時間 = 7 日)の、**通信のあった時間**だけ)。
+いまの 1 時間を、完了した時間の**中央値と MAD**(中央値からのずれの中央値。外れ値に強い)と比べる。機械学習ではなく、次の式だけ:
+
+    しきい値 = max( 中央値 + k_mad × 1.4826 × MAD,  中央値 × min_ratio,  下限(min_bytes_out / min_peers) )
+
+- 既定: `k_mad = 6`、`min_ratio = 3`、下限は 64 MiB / 時間・50 台 / 時間。**普段が少ないホストの、わずかな増加では出ない**(下限)。ばらつきが 0 のホストでも、倍率で守られる。
+- 種類: `traffic_surge`(外部への送信量)、`peer_surge`(接続先の数)。重大度は MEDIUM、しきい値の 3 倍以上で HIGH。確信度は `confidence_for`。
+- **いまの 1 時間が終わるのを待たない**: 量は増える一方なので、途中でしきい値を超えたら、そのフローの終了時に出す。ただし、**フローは終わってから(または 30 分ごとに)届く**ので、長い接続の途中の量は、そのぶん遅れて数える(`volume` の仕事)。
+- 根拠: `observed`(いまの 1 時間)・`threshold`・`baseline`(普段の中央値)・`features`(MAD・基準にした時間数・その時間の開始)。
+- 判定しない場合: 学習中、通信のあった時間が `min_samples`(既定 12)未満、ホストが `max_hosts` を超えた。接続先の数えは全ホストの合計で `max_peer_entries` まで(超えたら「以上」)。
+- `[detect.history]` を無効にするなら、`[detect.baseline]` も無効にする(設定の検査でエラー)。
 
 ### port_scan
 フローが終わった(または期限切れ・上限・終了で出力された)ときに、その送信元の「探り」を数える。**無応答のフローはタイムアウトの後にしか届かない**ので、検知は通信から最大で `[flow] unanswered_timeout_s`(既定 30 秒)遅れる。
@@ -61,7 +170,7 @@ systemd のユニットは `ProtectHome=yes` なので、一覧は `/etc/netsent
 
 ## 設定
 
-`netsentinel config example` の `[detect]`、`[detect.port_scan|syn_flood|dns|beacon|bad_ip]`、`[storage] store_alerts`、`[storage.retention] alerts_days`(既定 365 日・0 で消さない)。
+`netsentinel config example` の `[detect]`、`[detect.port_scan|syn_flood|dns|dns_domain|dns_server|beacon|bad_ip|bad_name|ja4|tls]`、`[storage] store_alerts`、`[storage.retention] alerts_days`(既定 365 日・0 で消さない)。
 未知のキー・型の違い・範囲外は、起動時に場所つきのエラーになる。`[detect] enabled = false` で、検知器そのものを作らない(コストゼロ)。
 
 ## しきい値の調整(`netsentinel detect`)
@@ -72,14 +181,111 @@ netsentinel detect pcap capture.pcapng -c netsentinel.toml --json   # 1 行 1 �
 netsentinel detect check-list /etc/netsentinel/bad-ips.txt          # 一覧が読めるか(件数・読めなかった行)
 ```
 
-手順: 普段の通信を `netsentinel pcap record` で録る → `detect pcap` で流す → 出た誤検知について、しきい値を上げるか許可リスト・除外ポートに足す → もう一度流して消えたことを確かめる。
+手順: 普段の通信を `netsentinel pcap record --snaplen 2048` で録る(既定の 256 では長い DNS 名が切れて、検知の確認が実際と合わない)→ `detect pcap` で流す → 出た誤検知について、しきい値を上げるか許可リスト・除外ポートに足す → もう一度流して消えたことを確かめる。
 保存も API も使わない(読み取り専用の確認)。
+
+### キャプチャの長さ(snaplen)と「読めなかった入力」(Step 15)
+
+検知は、パケットの先頭 snaplen バイトだけを見る。**既定は 2048**(`netsentinel run` / `live`。`[agent] snaplen`、`live --snaplen`)。
+agent の既定(256)のままだと、長い DNS 名の問い合わせが途中で切れて名前を読めず、`dns/odd_names` が**黙って**見逃していた
+(実測: 名前が IPv4 で 200 文字以上、IPv6 で 190 文字以上)。DNS トンネルは名前を長く使うので、これは実害のある見逃しだった。
+
+* 読めなかった入力は検知器が数える(`DetectStats.blind`)。増えている間は、健全性に **`truncated_input`(WARN)** が出る。
+* TLS の ClientHello も同じで、キャプチャで切れて読み切れなかった数が増えている間は、健全性に **`tls_truncated`(WARN)** が出る(`docs/tls.md`)。
+* `detect pcap --snaplen N` は、全長で録った pcap を「N バイトで取っていたら」の形に切り詰めて流す。切れて読めなかった入力があれば警告を出す。
+* agent の `--max-snaplen`(既定 2048)より大きい値は agent が断る(`not_allowed`)。上げるなら agent の起動引数も上げる。
+* 代償: 1 フレームあたりのメモリ・IPC の量が増える(測定は `docs/performance.md` 3.6)。**パケットの一部がメモリに載る**が、保存はしない(ペイロードの保存は既定で無効)。
+  `pcaptool record` の既定は agent の既定(256・ヘッダ中心)のまま。内容の一部を録りたいときだけ `--snaplen` を指定する(記録ファイルには通信の一部が残る)。
+
+### 検知の評価(`netsentinel detect eval`)
+
+検知を変えたときに、良くなったか・誤検知が増えていないかを、数字で比べる。ラベル付きの pcap の一覧(JSON)を流し、期待したアラートと突き合わせる:
+
+```json
+{"cases": [
+  {"name": "攻撃", "file": "attack.pcapng", "expect": ["port_scan/vertical", "dns/odd_names"]},
+  {"name": "ふつうの 1 日", "file": "calm.pcapng", "expect": []}
+]}
+```
+
+```
+netsentinel detect eval cases.json -c netsentinel.toml             # 表で表示
+netsentinel detect eval cases.json --json                          # JSON(前後の比較・記録用)
+netsentinel detect eval cases.json --snaplen 256                   # その snaplen で取っていたら
+netsentinel detect eval cases.json --strict                        # 見逃し・誤検知があれば終了コード 1(CI 向け)
+```
+
+`expect` は「検知器/種類」。空なら、何も出てはいけない(正常な通信)。結果は 検出 / 見逃し / 誤検知 と、検知器/種類ごとの適合率・再現率(分母が 0 なら `-`)。
+ファイル名は一覧の JSON があるディレクトリからの相対。利用者自身の通信を録った pcap も、同じ形で足せる。
+
+## TLS の ClientHello(Step 19)
+
+エンジンは、TCP の ClientHello を 1 回だけ読んで `TlsEvent` にする(`docs/tls.md`)。検知器は `wants_tls = True` にして `on_tls(events)` で受け取れる(読めなかった理由つきのイベントも来る)。
+使う検知器は `ja4`(Step 20。下の「JA4 の検知」)。件数と欠けは `DetectStats.tls`、画面の「TLS」タイル、健全性の `tls_truncated` / `tls_missed` で見える。
+設定は `[detect.tls] enabled` と記録の上限(`max_entries` / `max_per_host`)。ClientHello を読む側の上限は固定。検知器を直接渡して作ったエンジン(試験)は、`with_tls=True` にしたときだけ読む。
+
+### JA4 の検知(`ja4` 検知器、`[detect.ja4]`。Step 20)
+
+TLS クライアントの指紋(JA4)の「いつもと違う」を、**確信度の低い知らせ**として出す(`ja4_new` / `ja4_diverse` / `ja4_known` / `legacy_tls`)。**JA4 だけでは悪性と言わず、自動の対応には使わない**。エンジンは、検知器を呼んだ**あとで**、JA4・SNI・宛先を履歴(`HostHistory.on_tls`)に記録する(いまの接続自身で、JA4 が「知っているもの」にならないように)。条件・上限・記録・限界は `docs/tls.md` の「JA4」。`[detect.ja4] enabled` は `[detect.tls] enabled` が必要(設定の検査で止める)。
+
+## DNS の強化と、通信周期の拡張(Step 21)
+
+DNS(UDP/53)の問い合わせと TLS の SNI を材料に、4 つを足した。**どれも自動の遮断には結び付けない**(`response/decide.py` に規則が無い。`beacon` の名前ごとの `tcp_sni` も、遮断の提案から除く)。
+エンジンは、検知器を呼んだ**あとで**履歴に記録する(いまの問い合わせ自身で、DNS サーバーが「知っているもの」にならないように)。
+
+### dns_domain(`[detect.dns_domain]`): トンネルと DGA らしさ
+- **dns_tunnel**: 1 台が、同じ**登録ドメイン**の違うサブドメインを大量に引く(`dns` の `odd_names` は「1 回の名前が長い・ランダム」、こちらは「同じドメインへ違う名前を大量に」)。違う名前の数は、ドメインごとの 1024 ビットの表(リニアカウンティング。名前そのものは保存しない)で数える。TXT / NULL の問い合わせが大半なら、より少ない種類(20)で出す。
+- **dga_suspect**: 1 台が受け取った NXDOMAIN のうち、ランダムに見える別々のドメインが多い(8 種類以上、存在しなかったドメインの 60% 以上)。同じ名前の繰り返し・普通の名前の打ち間違いでは出ない。
+- **ランダムさの判定**(`looks_random`): 子音の連続・母音の割合・数字と文字の切り替わり・エントロピー・英単語にほとんど現れない 2 文字の並び、の 5 つの目印のうち 2 つ以上。16 進数の長い文字列も。
+  測った値(合成): 英単語 4.4 万語の 0.5%、実在しそうな正規の名前 300 件で 0 件が誤判定。でたらめな文字の DGA の 81%、英数字の DGA の 94%、16 進数の DGA の 99% を検出(`test_dnsdomain.py` が回帰として守る)。
+- **限界**: ①登録ドメインは末尾 2 ラベル(`co.jp` などは 3)の簡易判定で、Public Suffix List は使わない(依存を増やさない)。珍しい公開サフィックスでは、別組織のドメインが 1 つにまとまる / 分かれる。②**英単語をつなげて作る辞書型の DGA は見抜けない**(テストで明示)。③CDN・ウイルス対策・RBL は、ランダムなサブドメインを大量に引く正規の例が多いので、`ignore_domains`(既定の一覧 + 設定で足す)で除く。ここにあるドメインは、トンネルにも使われうるが見ない。④DoT / DoH の中は見えない(次の `dns_server`)。⑤実際の通信での誤検知の頻度は未確認。
+
+### dns_server(`[detect.dns_server]`): 想定外の DNS サーバー・DoT・DoH
+DoT / DoH は中身が見えず、`dns` / `dns_domain` をすり抜ける。ここは「使っている」という**事実**を LOW で知らせる(悪性とは言わない)。既定で有効、`enabled = false` で止められる。
+- `dns_server_new`: 学習を終えた内部ホストが、初めての**外部**の DNS サーバーに問い合わせた(`dnssrv` の記録を使う)。内部のリゾルバ・マルチキャストは対象外。
+- `dns_server_unexpected`: `expected_servers`(IP / CIDR)を決めてあるとき、そこに無いサーバー(**内部も含む**。ローグ DNS サーバー)への問い合わせ。決めたのは利用者なので、確信度は高い(重大度は MEDIUM)。この間 `new` は出さない。
+- `dot_use`: 外部への 853/tcp の TLS(ClientHello が読めれば MEDIUM、フローだけなら LOW)。
+- `doh_use`: SNI が、DoH を提供する既知の事業者の名前(組み込み 15 件 + `doh_names`)に一致(ラベルの境目での末尾一致)。**自前の DoH サーバー・ECH で隠された SNI は見つけられない**(ECH のときは確信度 LOW)。
+- `[detect.history]` / `[detect.tls]` が無効なら、`new` / `dot` / `doh` は材料が無く出ない(エラーにはしない)。
+
+### bad_name(`[detect.bad_name]`): 悪性ドメイン・SNI の一覧
+`bad_ip` と同じ作法: **自分で用意したローカルのファイルだけ**を起動時に読む(ネットワークからは取得しない。更新したら再起動)。1 行 1 件のドメイン名(`#` 以降はコメント、`0.0.0.0 example.test` の hosts 形式も可、`*.` と先頭の `.` は外す)。
+シンボリックリンクを追わない・通常のファイルだけ・誰でも書き込める状態は拒否・1 ファイル 32 MiB まで・件数上限(既定 50 万。1 件約 100 バイト)・読めない行は数える・**全部読めないファイルは起動時にエラー**・ラベルが 1 つだけの行(`com`)は読み飛ばす。
+照合は完全一致と、ラベルの境目での末尾一致(一覧に `evil.test` があれば `a.evil.test` は一致、`notevil.test` は不一致)。`files` が空なら検知器を作らない。
+`bad_domain_query`(DNS の問い合わせ。問い合わせただけで、接続したとは限らない)は MEDIUM、`bad_sni`(TLS 接続をはじめた)は HIGH。共有サイトや CDN を巻き込む一覧もあるので、**遮断は人が決める**(自動の対応なし)。
+
+### beacon の拡張
+- **送信サイズのそろい具合**: 間隔に加えて、送信バイト数のばらつき(MAD / 中央値)が `max_size_jitter`(0.2)以下なら、確信度を 1 段上げ、根拠(`features.size_jitter` / `size_uniform`)とメッセージに出す。
+- **名前(SNI)ごとの組**(`by_name`): 接続先のアドレスが変わる(CDN・ドメインを使い回す)ビーコンは、アドレスの組では間隔が見えない。ClientHello の SNI を(フローが終わるまで、最大 16384 件)覚え、同じ(機器, SNI, ポート)の接続を、**2 つ以上のアドレス**にわたって数える(`tcp_sni`)。1 つのアドレスだけなら、アドレスの組が知らせるので重ねて知らせない。ECH で隠された SNI は使わない。
+- **DNS の問い合わせの周期は使わない**: TTL で決まる周期の問い合わせが多すぎて、ふつうの通信と区別できない(設計上の判断)。
+
+## 相関・危険度順・誤検知の抑止(Step 22)
+
+検知器は 1 つずつ独立に動き、互いを知らない。Step 22 は、**出てきたアラートを読んで並べ直す層**を足した(新しいアラートは作らず、重大度も変えず、対応にもつながない)。
+
+### 相関(incident。`detect/correlate.py`、`[detect.correlate]`)
+- **ホスト**: アラートの src / dst のうち内部(`home_nets`。空ならプライベートアドレス全般)の側。外部からの探索は、探された内部ホストの incident になり、相手(外部)は `peers` に出る。どちらも外部なら src。どちらも無いアラートはまとめない。
+- **まとめ方**: 同じホストのアラートの間が `window_s`(1800 秒)より空かない限り 1 件。1 件の長さは `max_span_s`(24 時間)まで(超えたら分ける)。
+- **段階**: 検知器を大づかみな種類(探索 / 外部との接触 / 定期的・隠れた通信 / 持ち出しの疑い / その他)に分け、**最初に現れた順**に並べる。**攻撃の筋書きを断定するものではない**(順序は検知した時刻の順にすぎない)。表に無い検知器は「その他」。
+- **メモリ**: 1 回の計算に使うアラートは `max_alerts`(5000、新しい方から)。1 件の incident が持つアラートは 200 件まで(件数は全部数える)。保存はしない(読むたびに保存したアラートから計算する)。
+
+### ホストの危険度順(`detect/risk.py`)
+**確率ではなく、「どのホストから調べるか」の順番の目安**。点数 = 検知器ごとに「(重大度の重み 低 1・中 3・高 8)×(確信度の係数 低 0.5・中 1・高 1.5)×(古さの減衰。`half_life_s` = 6 時間ごとに半分)」を足し、**検知器ごとに `detector_cap`(12 点)で頭打ち**にして、全部足したもの。
+1 つの検知器が大量に出しても順位を独り占めせず、種類の違う検知が重なったホストが上に来る。**必ず内訳(検知器・件数・種類・上限の前後)を付けて出す**ので、なぜその順かが読める。係数と上限は、合成の通信で動作を確かめただけで、実際の通信で順位が妥当かは未確認(`[detect.correlate]` で調整できる)。
+
+### 誤検知の記録と抑止(`netsentinel suppress`、`core/models/suppression.py`)
+- **作る・終わらせるのは CLI だけ**: `netsentinel suppress add --detector D (--src IP | --dst IP | --kind K | --subject S) [--for 30d] --reason "なぜ誤検知か"`、`list [--all]`、`end ID`。API・画面・検知器・対応からはできない(API は読み取り専用のまま)。DB の `suppressions` 表(スキーマ v7。`netsentinel db migrate` で適用)に書く。
+- **効き方**: 規則に当てはまるアラートは、エンジンが**出さずに捨てる**(`suppressed_fp` に数える。冷却の記録も進めない)。指定した項目がすべて一致したときだけ当てはまる(完全一致)。検知器だけでは作れない(止めたいときは設定の `enabled = false`)。必ず期限がある(既定 30 日、最長 365 日)。有効な規則は最大 1000 件。
+- **捨てる方向にしか働かない**: 規則があっても、アラートが増える・遮断が増えることはない。規則に当てはまったアラートは、保存も対応(`ResponseManager`)への受け渡しもされない。
+- **反映**: 動いているサービスは 30 秒ごとに DB を読み、有効な規則だけをエンジンに丸ごと差し替える(`service/suppress_sync.py`)。DB が読めないあいだは直前の規則のまま続ける。期限はアラートの時刻でも確かめる(反映が遅れても、期限は守られる)。
+- **すでに保存したアラート**: 消さない。規則に当てはまるものは、危険度順と incident の計算からだけ除く(画面に「規則で除いた N 件」と出る。アラートの検索では、そのまま見える)。
+- 規則は `suppress add` のとき、過去 7 日の保存済みアラートのうち何件に当てはまるかを見せる(広すぎる規則に気づくため)。期限が切れた規則は、`response_days` を過ぎたら掃除される。
 
 ## 保存・API・画面
 
-- **DB**: マイグレーション v2 で `alerts` テーブル(`ts_ns` に索引)。`netsentinel db migrate` で適用。runs の掃除は、アラートが参照している run を残す。
-- **API**: `GET /api/v1/alerts?since&limit(≤1000)&detector&min_severity&addr`。DB があれば履歴(`source: "db"`)、無ければ起動してからのメモリ上のぶん(`"memory"`)、検知も保存も無効なら 404 `detect_disabled`。`/api/v1/storage` にも件数。スナップショットの `alerts`(統計と直近 20 件)。
-- **画面**: 「アラート」タブ(期間・重大度で絞る)、概要の「検知」タイル・「最近のアラート」。アラートの文字列(メッセージ・根拠)にはパケット由来のものが入るので、**textContent だけ**で描き、制御文字・双方向制御は見える形にする(`docs/ui.md`)。
+- **DB**: マイグレーション v2 で `alerts` テーブル(`ts_ns` に索引)、v4 で `confidence` と `subject` の列。`netsentinel db migrate` で適用。runs の掃除は、アラートが参照している run を残す。
+- **API**: `GET /api/v1/alerts?since&limit(≤1000)&detector&min_severity&addr&kind&text`(Step 22: `kind` は完全一致、`text` は message / subject に含まれる文字で、英字の大文字小文字は区別しない)。DB があれば履歴(`source: "db"`)、無ければ起動してからのメモリ上のぶん(`"memory"`)、検知も保存も無効なら 404 `detect_disabled`。`/api/v1/storage` にも件数。スナップショットの `alerts`(統計と直近 20 件)。
+- **画面**: 「アラート」タブ(期間・重大度・検知器・種類・アドレス・文字で絞る)・「ホスト」タブ(Step 22)、概要の「検知」タイル・「最近のアラート」。アラートの文字列(メッセージ・根拠)にはパケット由来のものが入るので、**textContent だけ**で描き、制御文字・双方向制御は見える形にする(`docs/ui.md`)。
 - **CLI**: `netsentinel db alerts [--since --limit --detector --min-severity --addr --json]`、`db purge --alerts-days`、`db status` に件数。
 - **ログ**: アラートごとに `netsentinel.detect` の WARNING 1 行。
 
@@ -87,10 +293,11 @@ netsentinel detect check-list /etc/netsentinel/bad-ips.txt          # 一覧が�
 
 | 観点 | テスト |
 |---|---|
-| 検知器ごとの境界値・状態の上限・偽造入力 | `test_detect_{portscan,synflood,dns,beacon,badip,netset}.py` |
+| 検知器ごとの境界値・状態の上限・偽造入力 | `test_detect_{portscan,synflood,dns,beacon,badip,netset}.py`、Step 21: `test_dnsdomain.py`・`test_dnsserver.py`・`test_badname.py` |
 | 重複抑制・許可リスト・隔離・上限 | `test_detect_engine.py` |
 | 本物のフレーム(パーサ・フロー表・統計・検知)で、合成した攻撃 6 種が全部見つかり、ふつうの通信 25 分(3 つの乱数の種)では **0 件** | `test_detect_integration.py`(`detect_traffic.py`) |
 | 保存の契約(メモリ / SQLite / PostgreSQL が同じ結果) | `test_storage_alerts.py`、writer・retention は `test_storage_writer.py` |
+| 相関・危険度順・誤検知の規則(エンジン・CLI・反映スレッド・API) | `test_detect_correlate.py`、`test_storage_suppress.py`、`test_suppress_cli.py`、`test_api_incidents.py` |
 | 設定 / API / 画面(実ブラウザ・敵対的な文字列)/ サービス全体 / CLI | `test_config.py`、`test_api_alerts.py`、`test_ui_e2e.py`、`test_detect_service_cli.py` |
 | 検知のコードを自動で壊してもテストが落ちるか(変異テスト) | 下の「変異テスト」 |
 
@@ -108,6 +315,12 @@ netsentinel detect check-list /etc/netsentinel/bad-ips.txt          # 一覧が�
 
 ## 限界(正直に)
 
+- 挙動による検知(Step 17)の既定のしきい値は、合成の通信と一般的な家庭の使い方の見立てで決めたものです。**実際の通信で、`detect pcap` / `detect eval` を使って調整してください**(特に `fanout` と `volume`)。
+- **基準線(Step 18)の限界**: 時間帯(昼・夜・平日・休日)は見ません(通信のあった時間をまとめて比べる)。夜だけ動く機器は、昼間の動きがすべて「普段」に混ざります。通信のあった時間だけを数えるので、「普段は動かない機器が動いた」は見えません。
+  「初めて」の記録は、上限で古いものから忘れる(忘れた相手は、また「初めて」と言われうる)。名前の登録ドメインは近似。**外から来た相手の「初めて」は見ていません**。再起動した時間の接続先の数は、それまでの数が下限になり、そこから数え足します(再起動の前の相手と同じ相手を、足し直すことはあります)。学習は壁時計ではなく、フロー・パケットの時刻で数えます(pcap の再生でも同じ)。
+- **DNS(Step 21)の限界**: 登録ドメインは簡易の判定、辞書型の DGA は見抜けない、DoT / DoH の中は見えない(利用の事実だけ)、DoH は既知の事業者の SNI だけ、一覧は自動更新しない。しきい値(50 種類・1000 文字・8 種類など)と「ランダムさ」の判定は、合成の通信と英単語辞書で測っただけで、**実際の通信での誤検知の頻度は未確認**です。
+- **JA4(Step 20)の限界**: JA4 は実装の目印で、悪性かどうかではありません。正規のソフトの更新・追加で「初めての JA4」が出ます。QUIC は見ません。実際の出る頻度は未確認です(`docs/tls.md`)。
+- **相関・危険度順(Step 22)の限界**: ホストの判定は「内部の側」だけ(NAT・プロキシの背後は 1 台に見える)。段階の分類は検知器の名前による大づかみで、同じ検知器の中の種類の違いは区別しない。点数の係数・上限・減衰は未調整(実通信での妥当性は未確認)。誤検知の規則は完全一致だけ(CIDR・ワイルドカードは無い)。反映は最大 30 秒遅れ、規則を作る前に出たアラートは取り消さない。
 - 検知は**ヒューリスティック**です。見逃しも誤検知もあります。**暗号化された通信の中身は見ません**(メタデータだけ)。
 - WSL2(NAT)の `eth0` で見えるのは WSL 内の通信だけです。LAN 全体の検知には、ミラーポートなどで見える場所に置く必要があります。
 - 一覧は自動更新しません。複数プロセス化していない(Step 12 の判断)ので、スキャンの集計は 1 プロセス内で完結します。

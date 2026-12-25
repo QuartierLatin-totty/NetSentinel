@@ -46,7 +46,7 @@ netsentinel live -i eth0 -c netsentinel.toml               # 端末表示も [fl
 
 ## 設定(TOML)
 
-セクション: `[agent]` `[logging]` `[service]` `[storage]` `[storage.retention]` `[flow]` `[stats]` `[health]` `[detect]`(+ `[detect.port_scan]` など。`docs/detect.md`)。`netsentinel config example` が、全項目を注釈つきで出す(`deploy/netsentinel.toml` と同一で、テストでずれを検出)。
+セクション: `[agent]` `[logging]` `[service]` `[storage]` `[storage.retention]` `[flow]` `[stats]` `[health]` `[detect]`(+ `[detect.port_scan]` `[detect.fanout]` `[detect.conn_fail]` `[detect.volume]` `[detect.long_conn]` `[detect.odd_packets]` `[detect.aggregate]` `[detect.history]` `[detect.baseline]` など。`docs/detect.md`)。`netsentinel config example` が、全項目を注釈つきで出す(`deploy/netsentinel.toml` と同一で、テストでずれを検出)。
 
 | 方針 | 理由 |
 |---|---|
@@ -56,7 +56,14 @@ netsentinel live -i eth0 -c netsentinel.toml               # 端末表示も [fl
 | ファイルは通常のファイル・world-writable でない・256 KiB 以下、`O_NOFOLLOW` で開く | すり替え・巨大ファイル対策 |
 | **秘密(DB のパスワード)は設定ファイルに書かない** | `NETSENTINEL_DSN` 環境変数、または `dsn_file`(group/other に権限があれば拒否)。ログ・例外には出ない(`redact_dsn`) |
 
+`[agent] snaplen` の既定は **2048**(Step 15。長い DNS 名・TLS を読むのに必要。以前は書かないと agent の既定の 256 だった。`pcaptool record` の既定は今も agent の既定)。
+agent の `--max-snaplen`(既定 2048)以下にすること。超えると、agent が `not_allowed` で断り、`netsentinel run` は理由つきで終了する。
+
 agent の許可 IF などは、攻撃面を小さくするため**設定ファイルではなく agent の起動引数**(systemd のユニット)に残している。
+
+`[service] queue_mb`(既定 16。Step 23)は、agent から受け取ったフレームを解析を待つあいだ溜めておく量の上限(MiB)。それまでは「256 バッチ」だけが上限で、
+フレームの大きさしだいで最悪 100 MB を超えた。超えたぶんは捨てて数え(`pipeline.frames_dropped`)、健全性に出る。現在の量は `pipeline.queue_bytes` / `queue_bytes_peak`(スナップショット)。
+RAM の少ない機器向けには、覚える量の上限だけを小さくした**小型プロファイル**がある(`netsentinel config example --profile small`、`deploy/netsentinel-small.toml`。導入手順は **`docs/install.md`**)。
 
 ## ログ
 
@@ -88,7 +95,7 @@ agent の許可 IF などは、攻撃面を小さくするため**設定ファ�
 
 ### スキーマとマイグレーション
 
-テーブル: `runs` / `flows` / `traffic_minutes` / `health_events` / `alerts`(Step 13・マイグレーション v2)/ `schema_migrations`。
+テーブル: `runs` / `flows` / `traffic_minutes` / `health_events` / `alerts`(Step 13・マイグレーション v2。v4 で `confidence` と `subject` を追加)/ `seen_entries`・`host_hours`(Step 18・v5。「初めて」の記録と、ホストごとの 1 時間の要約。`docs/detect.md`)/ `tls_seen`(Step 20・v6。(ホスト, JA4, SNI, 宛先)ごとの初めて・最後・回数。`docs/tls.md`。`[storage] store_history` と `history_days` に従う)/ `suppressions`(Step 22・v7。誤検知として人が CLI で記録した、期限つきの規則。`docs/detect.md`。`response_days` を過ぎた期限切れのものは掃除される)/ `schema_migrations`。
 
 - 適用済みの migration は**変えない**(変更は新しい version を足す)。SHA-256 チェックサムで改変を検出。
 - DB のスキーマが**プログラムより新しければ拒否**(古いプログラムで壊さない)。欠番も拒否。
@@ -102,7 +109,7 @@ FlowTable は、フローが終わるたびに**パケット処理の途中で**
 
 - `on_flow` / `add_traffic` / `add_event` は、ロックを取ってキューに積むだけ(待たない)。20,000 件を、DB が固まっている間に積んでも 2 秒かからないことをテストしている。
 - 別スレッドが、`flush_interval_s` ごと(または `batch_size` 件たまったら)にバッチで書く。
-- **キューは上限つき**(`queue_max`)。溢れたら捨てて数える。通信量・イベントは別のキューで、フローの洪水に押し出されない。
+- **キューは上限つき**(`queue_max`。既定 20,000 行。Step 23 で 50,000 から下げた)。溢れたら捨てて数える。通信量・イベントは別のキューで、フローの洪水に押し出されない。
 - 待てば直る失敗は、バッチを残して間隔を倍々に伸ばして再試行(1 秒 → 60 秒)。回復したら 1 秒に戻る。
 - 直らない失敗(1 行だけ不正など)は、バッチを二分割して原因の行だけを捨て、残りは保存する(`rejected` に数える)。
 - 起動時に DB が落ちていても、取り込みは始める。接続できしだい run を作り、溜めた分を保存する。ただし**スキーマが新しすぎる/権限不備など直らない失敗は、起動時に終了**する。
@@ -119,7 +126,7 @@ FlowTable は、フローが終わるたびに**パケット処理の途中で**
 
 ### 保存期間
 
-`[storage.retention]` の日数(0 = 削除しない。フロー 30 / 通信量 365 / イベント 180 / アラート 365)。起動の 30 秒後と `purge_interval_s` ごとに、**`purge_batch` 件ずつ古い順に**削除する(1 回の巨大な DELETE で書き込みを止めない)。基準はフローが `end_ns`、通信量が分の開始、イベントが時刻。run は、終了済みで、フロー・イベント・アラートが残っていないものだけ消す(実行中の run は決して消さない)。
+`[storage.retention]` の日数(0 = 削除しない。フロー 30 / 通信量 365 / イベント 180 / アラート 365 / 履歴 90)。履歴は、「初めて」の記録が最後に見た時刻、1 時間の要約がその時間の終わりで判断する。起動の 30 秒後と `purge_interval_s` ごとに、**`purge_batch` 件ずつ古い順に**削除する(1 回の巨大な DELETE で書き込みを止めない)。基準はフローが `end_ns`、通信量が分の開始、イベントが時刻。run は、終了済みで、フロー・イベント・アラートが残っていないものだけ消す(実行中の run は決して消さない)。
 
 ## systemd
 
@@ -200,6 +207,8 @@ nftables を触るのは、別プロセスの **responder**(CAP_NET_ADMIN だけ
 `approve` / `auto` は永続の保存先が要る。pcap の再生は常に `dry_run`。`/api/v1/status` の `response`(モード・responder との接続・件数)と、
 健全性の `disabled_components`(`response:responder_unreachable`)で状態が見える。停止のとき、キューに残ったアラートは**提案として記録する(適用はしない)**。
 全体は **`docs/response.md`**。
+
+誤検知の規則(Step 22。`netsentinel suppress`)は、同じ DB に置き、サービスが 30 秒ごとに読んで検知エンジンに反映する(`docs/detect.md`)。スナップショットの `alerts`(検知の統計)に `suppressed_fp`(規則で出さなかった数)と `suppression_rules`(いま効いている規則の数)が出る。
 
 ## 既知の制限
 

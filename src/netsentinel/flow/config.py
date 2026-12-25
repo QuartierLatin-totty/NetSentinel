@@ -15,8 +15,8 @@ class FlowConfig:
     active_timeout_s: float = 1800.0  # 長く続くフローを、この時間ごとに区切って出力する(フローは続く)
     sweep_interval_s: float = 1.0  # 期限切れの確認の間隔(パケット時刻で)
     # --- 上限(メモリ) ---
-    max_flows: int = 100_000
-    max_unanswered: int = 50_000  # 応答の無いフローの上限。偽装 SYN / UDP flood で、成立した通信を追い出させないため
+    max_flows: int = 50_000  # Step 23: 100,000 → 50,000(上限いっぱいで約 45 MB。1 台の機器のふつうの同時接続数は数千〜1 万本)
+    max_unanswered: int = 25_000  # 応答の無いフローの上限。偽装 SYN / UDP flood で、成立した通信を追い出させないため
     # --- 観測の癖への対応 ---
     loopback_ifindexes: frozenset[int] = frozenset()  # lo など。1 つのパケットが IN と OUT の 2 回見えるので、IN 側を捨てる
 

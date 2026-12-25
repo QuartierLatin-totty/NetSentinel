@@ -204,3 +204,16 @@ def test_a_single_event_is_enough_for_each_warning() -> None:
     m = HealthMonitor()
     m.evaluate(HealthSample(frames_received=1), 0)
     assert codes(m.evaluate(HealthSample(frames_received=2, lost_batches=1), NS)) == {"lost_batches"}
+
+
+def test_truncated_input_warns_only_on_new_blind_inputs_and_clears() -> None:
+    """snaplen が小さくて検知器が読めなかった入力(blind)は、増えている間だけ警告になる。昔の累計では警告しない。"""
+    m = HealthMonitor(HealthConfig(window_s=10))
+    base = m.evaluate(HealthSample(frames_received=100, blind_inputs=500), 0)
+    assert base.level == OK and "truncated_input" not in codes(base)
+    r = m.evaluate(HealthSample(frames_received=200, blind_inputs=520), 1 * NS)
+    assert r.level == WARN and "truncated_input" in codes(r)
+    issue = next(i for i in r.issues if i.code == "truncated_input")
+    assert "20" in issue.message and "2048" in issue.message
+    later = m.evaluate(HealthSample(frames_received=300, blind_inputs=520), 30 * NS)
+    assert "truncated_input" not in codes(later)

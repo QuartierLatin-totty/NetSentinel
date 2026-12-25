@@ -64,6 +64,24 @@ class DnsError(NetSentinelError):
     DnsMessage.issues に記録して、読めたところまでを返す(攻撃者が作れる入力で、解析全体を止めないため)。"""
 
 
+class TlsError(NetSentinelError):
+    """TLS の ClientHello として読めない(レコード・ハンドシェイクの長さが合わない、など)。攻撃者が作れる入力なので、
+    呼び出し側は必ず捕まえて「読めなかった」と数える(解析全体を止めない)。"""
+
+
+class TlsIncomplete(TlsError):
+    """ここまでは ClientHello として正しいが、バイト列が足りない(TCP で分割されている、またはキャプチャで切れている)。
+    needed: 読み切るのに最低限必要な、先頭からのバイト数(これ以上の見積もりは、続きが来るまで分からない)。"""
+
+    def __init__(self, message: str, needed: int) -> None:
+        super().__init__(message)
+        self.needed = needed
+
+
+class TlsTooLarge(TlsError):
+    """ClientHello として宣言された長さが、上限(8 KiB)を超えている。メモリを使わせるための偽物の可能性があるので、読まずに数える。"""
+
+
 class ConfigError(NetSentinelError):
     """設定ファイルの不備(TOML の構文、未知のキー、型・範囲の誤り、安全でないファイル権限)。どのキーが悪いかをメッセージに含める。"""
 

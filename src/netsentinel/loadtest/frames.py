@@ -39,3 +39,21 @@ def dns_query(ident: int, qname: str, qtype: int = 1) -> bytes:
     """DNS の問い合わせ(RD=1、質問 1 つ)。"""
     labels = b"".join(bytes([len(p)]) + p.encode("ascii") for p in qname.split(".") if p)
     return struct.pack("!HHHHHH", ident & 0xFFFF, 0x0100, 1, 0, 0, 0) + labels + b"\x00" + struct.pack("!HH", qtype, 1)
+
+
+def tls_client_hello(sni: str, *, padding: int = 0) -> bytes:
+    """TLS の ClientHello(レコード込み。SNI・ALPN・groups・署名方式・supported_versions つき)。padding: 末尾の padding 拡張のバイト数(大きくして分割させる用)。"""
+    def ext(t: int, body: bytes) -> bytes:
+        return struct.pack("!HH", t, len(body)) + body
+
+    name = sni.encode("ascii")
+    entry = b"\x00" + struct.pack("!H", len(name)) + name
+    alpn = b"\x02h2\x08http/1.1"
+    exts = (ext(0, struct.pack("!H", len(entry)) + entry) + ext(10, b"\x00\x06\x00\x1d\x00\x17\x00\x18")
+            + ext(13, b"\x00\x04\x04\x03\x08\x04") + ext(16, struct.pack("!H", len(alpn)) + alpn) + ext(43, b"\x04\x03\x04\x03\x03"))
+    if padding:
+        exts += ext(21, b"\x00" * padding)
+    body = (b"\x03\x03" + bytes(range(32)) + b"\x00" + struct.pack("!H", 6) + b"\x13\x01\x13\x02\xc0\x2f" + b"\x01\x00"
+            + struct.pack("!H", len(exts)) + exts)
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + struct.pack("!H", len(hs)) + hs

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qsl
@@ -50,6 +51,39 @@ def p_ip(text: str) -> str:
         return str(ipaddress.ip_address(text))
     except ValueError:
         raise ValueError("IP アドレスとして読めません") from None
+
+
+_JA4_RE = re.compile(r"^[tqd][0-9a-z]{2}[di][0-9]{4}[0-9A-Za-z]{2}_[0-9a-f]{12}_[0-9a-f]{12}$")
+
+
+def p_ja4(text: str) -> str:
+    if not _JA4_RE.match(text):
+        raise ValueError("JA4 の形(例: t13d1516h2_8daaf6152771_e5627efa2ab1)で指定してください")
+    return text
+
+
+def p_sni(text: str) -> str:
+    """SNI(ホスト名)。探すためだけの文字列なので、長さと文字だけを確かめる(SQL には、値として渡す)。"""
+    if not text or len(text) > 253 or not text.isascii() or not text.isprintable():
+        raise ValueError("SNI は 253 文字までの、表示できる ASCII 文字で指定してください")
+    return text.lower()
+
+
+_WORD_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+
+
+def p_word(text: str) -> str:
+    """検知の種類(kind)など、短い識別子。"""
+    if not _WORD_RE.match(text):
+        raise ValueError("英数字と _ . : - だけの、64 文字までで指定してください")
+    return text
+
+
+def p_text(text: str) -> str:
+    """アラートの文の検索語(値として DB に渡す。% や _ は、ただの文字として探す)。"""
+    if not text or len(text) > 64 or not text.isprintable():
+        raise ValueError("1〜64 文字の、表示できる文字で指定してください")
+    return text
 
 
 def p_resolution(text: str) -> int:

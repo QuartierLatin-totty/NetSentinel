@@ -17,7 +17,7 @@ export function createLive(host) {
   let last = null;
 
   const banner = el("div", { class: "banner", "data-level": "OK", role: "status" });
-  const tiles = { rate: tile("通信速度(直近 5 秒)"), pps: tile("パケット数"), flows: tile("続いているフロー"), drops: tile("取りこぼし"), dns: tile("DNS(直近)"), alerts: tile("検知"), response: tile("対応"), store: tile("保存") };
+  const tiles = { rate: tile("通信速度(直近 5 秒)"), pps: tile("パケット数"), flows: tile("続いているフロー"), drops: tile("取りこぼし"), dns: tile("DNS(直近)"), tls: tile("TLS(ClientHello)"), alerts: tile("検知"), response: tile("対応"), store: tile("保存") };
   const chartCard = el("div", { class: "card" });
   const bandwidthHost = el("div", {});
   const metricBtns = [["bps", "bit/s"], ["pps", "pkt/s"]].map(([key, label]) =>
@@ -95,8 +95,13 @@ export function createLive(host) {
     tiles.dns.value.textContent = fmtCount(dns.recent_queries);
     tiles.dns.sub.textContent = `NXDOMAIN ${fmtCount(dns.recent_nxdomain)}`;
     const al = snap.alerts || { enabled: false };
+    const tls = al.tls || {};
+    tiles.tls.value.textContent = al.enabled && al.tls && al.tls.candidates !== undefined ? fmtCount(tls.ok || 0) : "無効";
+    const tlsLost = (tls.truncated || 0) + (tls.incomplete || 0) + (tls.too_large || 0) + (tls.dropped_full || 0) + (tls.dropped_ooo || 0);
+    tiles.tls.sub.textContent = !(al.enabled && al.tls && al.tls.candidates !== undefined) ? "設定の [detect.tls] enabled"
+      : tlsLost ? `読めなかった ${fmtCount(tlsLost)}(snaplen で切れた ${fmtCount(tls.truncated || 0)}) / 待ち ${fmtCount(tls.pending || 0)}` : `分割から読んだ ${fmtCount(tls.reassembled || 0)} / 待ち ${fmtCount(tls.pending || 0)}`;
     tiles.alerts.value.textContent = al.enabled ? fmtCount(al.alerts) : "無効";
-    tiles.alerts.sub.textContent = !al.enabled ? "設定の [detect] enabled" : al.disabled.length ? `停止中の検知器: ${al.disabled.map((d) => safeText(d, 20)).join(", ")}` : `まとめた ${fmtCount(al.suppressed_cooldown)} 件`;
+    tiles.alerts.sub.textContent = !al.enabled ? "設定の [detect] enabled" : al.disabled.length ? `停止中の検知器: ${al.disabled.map((d) => safeText(d, 20)).join(", ")}` : al.history && al.history.learning > 0 ? `学習中 ${fmtCount(al.history.learning)} 台(あと ${fmtDuration(al.history.learning_left_s)})` : `まとめた ${fmtCount(al.suppressed_cooldown)} 件`;
     if (al.enabled) drawAlerts(alertsHost, al.recent, "アラートはありません(疑わしい通信は見つかっていません)");
     else { clear(alertsHost); alertsHost.append(el("p", { class: "empty-note", text: "検知は無効です" })); }
     const resp = snap.service && snap.service.response;

@@ -11,6 +11,12 @@ overflow の方針
     "drop"  キューが満杯なら、そのバッチを捨てて数える(ライブ向け。通信を止めない)
     "block" 満杯なら空くまで待つ(pcap ファイルの変換向け。1つも失わない)
 
+「満杯」は 2 つの上限のどちらかに届いたとき: バッチ数(queue_batches)と、**キューが抱えるバイト数(queue_bytes)**。
+バッチ数だけでは、1 バッチのフレーム数と 1 フレームの大きさ(snaplen 2048)しだいで、最悪の使用量が 100 MB を超えた
+(Step 23 の測定: 偽の大きなフレームの洪水で、キューだけで約 98 MB)。バイト数は、フレームの中身 + 1 フレームの
+オブジェクトの重さの見積もり(FRAME_OVERHEAD_BYTES)で数える。1 つのバッチがそれだけで上限を超えても、キューが空なら受け入れる
+(読んだものを黙って全部捨てない)。
+
 失敗の扱い
     * sink が例外を出したら、数えて続行する。連続 max_sink_errors 回失敗した sink は外す(ディスクフルなどで
       毎バッチ失敗し続けて、ログと CPU を食うのを防ぐ)。他の sink には影響しない。
@@ -37,6 +43,16 @@ log = logging.getLogger(__name__)
 
 _END = object()  # キューの終端(reader → 消費側への「もう来ない」)
 
+# 1 フレームが、中身(data)のほかに使うメモリの見積もり(RawFrame のオブジェクト・bytes のヘッダ・時刻などの int・バッチの tuple の枠)。
+# tracemalloc での実測は 1 フレームあたり約 190 バイト(Step 23)。
+FRAME_OVERHEAD_BYTES = 192
+
+
+def batch_cost(batch: FrameBatch) -> int:
+    """バッチがキューにいる間に使うメモリの見積もり(バイト)。"""
+    frames = batch.frames
+    return sum(f.cap_len for f in frames) + FRAME_OVERHEAD_BYTES * len(frames)
+
 
 @dataclass(frozen=True, slots=True)
 class PipelineStats:
@@ -55,6 +71,8 @@ class PipelineStats:
     batches_dropped: int = 0
     frames_dropped: int = 0
     queue_depth: int = 0
+    queue_bytes: int = 0  # いまキューが抱えているメモリの見積もり(バイト)。queue_bytes を指定していなくても数える
+    queue_bytes_peak: int = 0  # 起動からの最大
     sink_errors: dict[str, int] = field(default_factory=dict)
     disabled_sinks: tuple[str, ...] = ()
     source: FrameSourceStats = field(default_factory=FrameSourceStats)
@@ -81,12 +99,15 @@ class Pipeline:
         sinks: Sequence[FrameSink],
         *,
         queue_batches: int = 256,
+        queue_bytes: int | None = None,
         overflow: str = "drop",
         poll_s: float = 0.1,
         max_sink_errors: int = 5,
         stopper: Callable[[], Any] | None = None,
     ) -> None:
-        """stopper: 停止時に呼ぶ「source を止める処理」(IpcFrameSource.stop など)。
+        """queue_bytes: キューが抱えるメモリの上限(バイト。None = バッチ数の上限だけ)。
+
+        stopper: 停止時に呼ぶ「source を止める処理」(IpcFrameSource.stop など)。
 
         IPC の stop は、agent が最後に送るバッチを受け取る相手(= 読み続ける reader)を必要とする。
         そこで停止要求を受けたら、別スレッドで stopper を実行しつつ reader は読み続け、stopper が
@@ -96,8 +117,14 @@ class Pipeline:
             raise ValueError("overflow は 'drop' か 'block'")
         if queue_batches < 1 or max_sink_errors < 1:
             raise ValueError("queue_batches と max_sink_errors は 1 以上にしてください")
+        if queue_bytes is not None and queue_bytes < 1:
+            raise ValueError("queue_bytes は 1 以上にしてください(上限なしは None)")
         self._source = source
-        self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_batches)
+        self._queue: queue.Queue[Any] = queue.Queue(maxsize=queue_batches)  # 中身は (バッチ, 見積もりバイト) か _END
+        self._queue_bytes_max = queue_bytes
+        self._bytes_cond = threading.Condition()  # 下の 3 つを守る(reader と消費側の 2 スレッドが触る。バッチごとに 1 回だけ)
+        self._queued_bytes = 0
+        self._queued_bytes_peak = 0
         self._overflow = overflow
         self._poll_s = poll_s
         self._max_sink_errors = max_sink_errors
@@ -128,7 +155,7 @@ class Pipeline:
             batches_in=self._batches_in, frames_in=self._frames_in,
             batches_out=self._batches_out, frames_out=self._frames_out,
             batches_dropped=self._batches_dropped, frames_dropped=self._frames_dropped,
-            queue_depth=self._queue.qsize(),
+            queue_depth=self._queue.qsize(), queue_bytes=self._queued_bytes, queue_bytes_peak=self._queued_bytes_peak,
             sink_errors={s.name: s.errors for s in self._sinks if s.errors},
             disabled_sinks=tuple(s.name for s in self._sinks if s.disabled),
             source=self._source.stats(), end_reason=self._end_reason,
@@ -158,9 +185,11 @@ class Pipeline:
         """reader が終了するまで待つ。消費側が先に抜けた場合に、reader が満杯のキューで詰まらないよう空にし続ける。"""
         while reader.is_alive():
             try:
-                self._queue.get(timeout=0.05)
+                item = self._queue.get(timeout=0.05)
             except queue.Empty:
-                pass
+                continue
+            if item is not _END:
+                self._release(item[1])  # 捨てるだけだが、バイト数は返す(reader が「入らない」で待ち続けないように)
         reader.join()
 
     # ---- reader ----
@@ -199,21 +228,43 @@ class Pipeline:
         except BaseException as exc:  # noqa: BLE001
             self.stop_error = exc
 
+    def _reserve(self, cost: int, *, wait: bool) -> bool:
+        """キューに cost バイトぶんの場所を確保する。wait=False で入らなければ False(確保しない)。"""
+        limit = self._queue_bytes_max
+        with self._bytes_cond:
+            while limit is not None and self._queued_bytes > 0 and self._queued_bytes + cost > limit:
+                if not wait:
+                    return False
+                self._bytes_cond.wait(self._poll_s)  # 消費側が取り出すと起こされる(起こされなくても poll_s ごとに確かめ直す)
+            self._queued_bytes += cost
+            self._queued_bytes_peak = max(self._queued_bytes_peak, self._queued_bytes)
+            return True
+
+    def _release(self, cost: int) -> None:
+        with self._bytes_cond:
+            self._queued_bytes -= cost
+            self._bytes_cond.notify()
+
     def _enqueue(self, batch: FrameBatch) -> None:
         self._batches_in += 1
         self._frames_in += len(batch.frames)
+        cost = batch_cost(batch)
         if self._overflow == "block":
+            self._reserve(cost, wait=True)
             while True:
                 try:
-                    self._queue.put(batch, timeout=self._poll_s)
+                    self._queue.put((batch, cost), timeout=self._poll_s)
                     return
                 except queue.Full:
                     continue  # 消費側が詰まっている間は待つ(消費側が生きている限り、いずれ空く)
-        try:
-            self._queue.put_nowait(batch)
-        except queue.Full:
-            self._batches_dropped += 1
-            self._frames_dropped += len(batch.frames)
+        if self._reserve(cost, wait=False):
+            try:
+                self._queue.put_nowait((batch, cost))
+                return
+            except queue.Full:
+                self._release(cost)
+        self._batches_dropped += 1
+        self._frames_dropped += len(batch.frames)
 
     # ---- 消費 ----
     def _consume_loop(self) -> None:
@@ -221,11 +272,13 @@ class Pipeline:
             item = self._queue.get()
             if item is _END:
                 return
+            batch, cost = item
+            self._release(cost)  # 取り出した時点で場所を返す(処理中のバッチ 1 つ分は、キューの外)
             self._batches_out += 1
-            self._frames_out += len(item.frames)
+            self._frames_out += len(batch.frames)
             for state in self._sinks:
                 if not state.disabled:
-                    self._deliver(state, item)
+                    self._deliver(state, batch)
 
     def _deliver(self, state: _SinkState, batch: FrameBatch) -> None:
         try:

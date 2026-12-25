@@ -20,6 +20,9 @@ LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 LOG_FORMATS = ("text", "json")
 BACKENDS = ("none", "memory", "sqlite", "postgres")
 DEFAULT_RUN_DIR = Path("/run/netsentinel")
+# 監視(run / live)が agent に頼む 1 フレームあたりの取得バイト数。DNS の長い名前・TLS ClientHello などを解析するのに必要。
+# 256 では長い DNS 名が切れて検知が漏れる(Step 15)。agent の既定(256)は、ヘッダ中心の記録(pcaptool record)のためにそのまま。
+MONITOR_SNAPLEN = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +33,7 @@ class AgentSection:
     run_dir: Path = DEFAULT_RUN_DIR
     uids: tuple[int, ...] = ()  # agent として許容する uid(空 = root と自分自身)
     iface: str = ""  # 監視するインターフェース(run では必須)
-    snaplen: int | None = None  # None = agent の既定
+    snaplen: int | None = MONITOR_SNAPLEN  # None = agent の既定(256。長い DNS 名などが切れる)
     bpf_filter: str | None = None
     loopback_interfaces: tuple[str, ...] = ()  # IN 側の複製を数えない IF 名(iface が lo なら自動)
     reconnect_initial_s: float = 0.5
@@ -80,9 +83,10 @@ class RetentionSection:
     events_days: float = 180.0  # 健全性イベント(「いつ見えていなかったか」の記録)
     alerts_days: float = 365.0  # 検知のアラート(件数が少なく、あとから見返す価値が高い)
     response_days: float = 365.0  # 対応(遮断)の記録と監査
+    history_days: float = 90.0  # 「初めて」の記録と、ホストごとの 1 時間の要約(基準線の材料)
 
     def __post_init__(self) -> None:
-        if min(self.flows_days, self.traffic_days, self.events_days, self.alerts_days, self.response_days) < 0:
+        if min(self.flows_days, self.traffic_days, self.events_days, self.alerts_days, self.response_days, self.history_days) < 0:
             raise ValueError("保存期間は 0 以上にしてください(0 = 削除しない)")
 
 
@@ -96,9 +100,10 @@ class StorageSection:
     store_traffic: bool = True
     store_events: bool = True
     store_alerts: bool = True
+    store_history: bool = True  # 「初めて」の記録と 1 時間の要約(基準線の材料)を保存する(再起動をまたいで「初めて」「普段」を覚える)
     flush_interval_s: float = 2.0
     batch_size: int = 500
-    queue_max: int = 50_000  # DB が遅い/止まっているときに溜める上限(超えたら新しいものを捨てて数える)
+    queue_max: int = 20_000  # DB が遅い/止まっているときに溜める上限(超えたら新しいものを捨てて数える)
     purge_interval_s: float = 3600.0
     purge_batch: int = 5000  # 1 回の DELETE で消す行数の上限(長いロックを避ける)
     traffic_grace_s: float = 120.0  # 1 分バケットを、終わってからこの秒数後に確定して保存する(遅れて来るパケットを待つ)
@@ -120,10 +125,13 @@ class ServiceSection:
     tick_interval_s: float = 1.0  # 時計を進め、健全性を判定する間隔
     shutdown_timeout_s: float = 15.0  # 停止処理(残りの保存を含む)を待つ上限
     notify_systemd: bool = True  # NOTIFY_SOCKET があれば READY / WATCHDOG を送る
+    queue_mb: int = 16  # agent から受け取ったフレームを、解析を待つあいだ溜めておく量の上限(MiB)。超えたぶんは捨てて数える(Step 23)
 
     def __post_init__(self) -> None:
         if self.tick_interval_s <= 0 or self.shutdown_timeout_s <= 0:
             raise ValueError("tick_interval_s / shutdown_timeout_s は正の数にしてください")
+        if not 1 <= self.queue_mb <= 1024:
+            raise ValueError("queue_mb は 1〜1024 にしてください")
 
 
 _ORIGIN_RE = re.compile(r"https?://[a-z0-9.\-]+(:\d{1,5})?|https?://\[[0-9a-f:]+\](:\d{1,5})?")

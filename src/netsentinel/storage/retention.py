@@ -29,9 +29,10 @@ class RetentionPolicy:
     events_days: float = 180  # 日数。0 = 消さない(小数可)
     alerts_days: float = 365
     response_days: float = 365  # 対応の記録と監査(監査は長めに残す)
+    history_days: float = 90  # 「初めて」の記録と、ホストごとの 1 時間の要約(Step 18)
 
     def __post_init__(self) -> None:
-        for name in ("flows_days", "traffic_days", "events_days", "alerts_days", "response_days"):
+        for name in ("flows_days", "traffic_days", "events_days", "alerts_days", "response_days", "history_days"):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} は 0 以上")
 
@@ -43,13 +44,14 @@ class PurgeResult:
     events: int = 0
     alerts: int = 0
     response: int = 0
+    history: int = 0
     runs: int = 0
     batches: int = 0
     complete: bool = True  # False: 止める指示で途中までにした
 
     @property
     def total(self) -> int:
-        return self.flows + self.traffic + self.events + self.alerts + self.response + self.runs
+        return self.flows + self.traffic + self.events + self.alerts + self.response + self.history + self.runs
 
 
 def cutoffs(policy: RetentionPolicy, now_ns: int) -> dict[str, int | None]:
@@ -59,7 +61,7 @@ def cutoffs(policy: RetentionPolicy, now_ns: int) -> dict[str, int | None]:
 
     out: dict[str, int | None] = {"flows": cut(policy.flows_days), "events": cut(policy.events_days), "traffic": cut(policy.traffic_days),
                                   "alerts": cut(policy.alerts_days),
-                                  "response": cut(policy.response_days)}
+                                  "response": cut(policy.response_days), "history": cut(policy.history_days)}
     # run は、フローとイベントの「遅い方」の期限(どちらかが無期限なら消さない)。アラートが残っている run は、DB 側が消さない(順序: runs は最後)
     out["runs"] = None if policy.flows_days == 0 or policy.events_days == 0 else cut(max(policy.flows_days, policy.events_days))
     return out
@@ -78,7 +80,7 @@ def purge(
     """期限を過ぎたものを、バッチごとに消す。StorageError はそのまま送出する(それまでの削除は有効)。"""
     if batch < 1:
         raise ValueError("batch は 1 以上")
-    counts = {"flows": 0, "traffic": 0, "events": 0, "alerts": 0, "response": 0, "runs": 0}
+    counts = {"flows": 0, "traffic": 0, "events": 0, "alerts": 0, "response": 0, "history": 0, "runs": 0}
     batches = 0
     complete = True
     for kind, cutoff in cutoffs(policy, now_ns).items():
@@ -96,7 +98,7 @@ def purge(
             pause()
         if not complete:
             break
-    return PurgeResult(counts["flows"], counts["traffic"], counts["events"], counts["alerts"], counts["response"], counts["runs"], batches, complete)
+    return PurgeResult(counts["flows"], counts["traffic"], counts["events"], counts["alerts"], counts["response"], counts["history"], counts["runs"], batches, complete)
 
 
 class Purger:
@@ -132,7 +134,7 @@ class Purger:
         self.last_result = result
         self.total_deleted += result.total
         if result.total:
-            log.info("保存期間を過ぎたデータを削除しました: フロー %d / 通信量 %d 分 / イベント %d / アラート %d / 対応 %d / run %d", result.flows, result.traffic, result.events, result.alerts, result.response, result.runs)
+            log.info("保存期間を過ぎたデータを削除しました: フロー %d / 通信量 %d 分 / イベント %d / アラート %d / 対応 %d / 履歴 %d / run %d", result.flows, result.traffic, result.events, result.alerts, result.response, result.history, result.runs)
         return result
 
     def _loop(self) -> None:

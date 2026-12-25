@@ -14,26 +14,22 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from netsentinel.analysis.dns import parse_dns
-from netsentinel.core.errors import DnsError
-from netsentinel.core.models import DnsSnapshot, RawFrame, TopEntry
-from netsentinel.core.models.packet import F_FRAGMENT, F_LATER_FRAGMENT, PROTO_UDP, PacketSummary
-from netsentinel.core.models.raw_frame import Direction
+from netsentinel.analysis.dns_events import DnsEventSource
+from netsentinel.core.models import DNS_FRAGMENT, DNS_UNDECODABLE, DnsEvent, DnsSnapshot, RawFrame, TopEntry
+from netsentinel.core.models.packet import PacketSummary
 from netsentinel.stats.config import StatsConfig
 from netsentinel.stats.topn import WindowedTop
 
-_IN = Direction.IN
 _RCODE_SERVFAIL, _RCODE_NXDOMAIN = 2, 3
-_MAX_PARSE_BYTES = 1500  # 通常の UDP DNS は 512〜1232 バイト。それ以上は読まない(CPU を食わせない)
 
 
 class DnsStats:
     consumer_name = "DnsStats"
 
-    def __init__(self, config: StatsConfig | None = None, *, ports: Sequence[int] = (53,)) -> None:
+    def __init__(self, config: StatsConfig | None = None, *, ports: Sequence[int] = (53,), events: DnsEventSource | None = None) -> None:
+        """events: 検知と共有する DnsEventSource(同じパケットの DNS を 1 回だけ解析する)。省略すると自分用を作る。共有するときは、ports を同じにする。"""
         self._cfg = config or StatsConfig()
-        self._ports = frozenset(ports)
-        self._loopback = self._cfg.loopback_ifindexes
+        self._events = events if events is not None else DnsEventSource(ports, self._cfg.loopback_ifindexes)
         c = self._cfg
         self._queries = WindowedTop[str](c.top_capacity, c.top_bucket_s, c.top_buckets)
         self._nx = WindowedTop[str](c.top_capacity, c.top_bucket_s, c.top_buckets)
@@ -41,39 +37,25 @@ class DnsStats:
         self._now_ns = 0
 
     def on_packets(self, frames: Sequence[RawFrame], summaries: Sequence[PacketSummary]) -> None:
-        ports = self._ports
-        loop = self._loopback
-        for frame, s in zip(frames, summaries, strict=True):
-            if s.proto != PROTO_UDP or not s.payload_off or s.flags & F_LATER_FRAGMENT:
-                continue
-            if s.sport not in ports and s.dport not in ports:
-                continue
-            if s.direction == _IN and s.ifindex in loop:
-                continue
-            if s.ts_ns > self._now_ns:
-                self._now_ns = s.ts_ns
-            if s.flags & F_FRAGMENT:  # 先頭フラグメントだけでは、DNS として読み切れない
+        self.on_events(self._events.events(frames, summaries))
+
+    def on_events(self, events: Sequence[DnsEvent]) -> None:
+        for ev in events:
+            if ev.ts_ns > self._now_ns:
+                self._now_ns = ev.ts_ns
+            if ev.status == DNS_FRAGMENT or ev.status == DNS_UNDECODABLE:  # 先頭フラグメントは読み切れない / 壊れている
                 self.undecodable += 1
                 continue
-            data = frame.data[s.payload_off:s.payload_off + min(s.payload_len, _MAX_PARSE_BYTES)]
-            try:
-                msg = parse_dns(data)
-            except DnsError:
-                self.undecodable += 1
-                continue
-            qname = msg.questions[0].name.lower() if msg.questions else ""
-            if not msg.is_response:
+            qname = ev.qname.lower()
+            if not ev.is_response:
                 self.queries += 1
-                if qname:
-                    self._queries.add(s.ts_ns, qname)
-                else:
-                    self._queries.add(s.ts_ns, "(質問なし)")
+                self._queries.add(ev.ts_ns, qname or "(質問なし)")
             else:
                 self.responses += 1
-                if msg.rcode == _RCODE_NXDOMAIN:
+                if ev.rcode == _RCODE_NXDOMAIN:
                     self.nxdomain += 1
-                    self._nx.add(s.ts_ns, qname or "(質問なし)")
-                elif msg.rcode == _RCODE_SERVFAIL:
+                    self._nx.add(ev.ts_ns, qname or "(質問なし)")
+                elif ev.rcode == _RCODE_SERVFAIL:
                     self.servfail += 1
 
     def close(self) -> None:

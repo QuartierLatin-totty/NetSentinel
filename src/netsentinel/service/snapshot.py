@@ -44,7 +44,7 @@ def view_to_dict(view: MonitorView) -> dict[str, Any]:
                   "top": [r.to_dict() for r in view.top_flows]},
         "pipeline": {"frames_in": view.pipeline.frames_in, "frames_dropped": view.pipeline.frames_dropped,
                      "kernel_drops": view.pipeline.source.kernel_drops, "agent_drops": view.pipeline.source.agent_drops,
-                     "queue_depth": view.pipeline.queue_depth},
+                     "queue_depth": view.pipeline.queue_depth, "queue_bytes": view.pipeline.queue_bytes, "queue_bytes_peak": view.pipeline.queue_bytes_peak},
         "analysis": {"packets": view.analysis.packets, "internal_errors": view.analysis.internal_errors},
         "alerts": alerts_dict(view),
     }

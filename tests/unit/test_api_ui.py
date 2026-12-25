@@ -16,7 +16,7 @@ HTML = "text/html; charset=utf-8"
 JS = "text/javascript; charset=utf-8"
 EXPECTED_TYPES = {
     "/": HTML, "/index.html": HTML, "/static/style.css": "text/css; charset=utf-8", "/static/favicon.svg": "image/svg+xml",
-    **{f"/static/{n}.js": JS for n in ("app", "util", "client", "charts", "live", "alerts", "response", "history", "flows")},
+    **{f"/static/{n}.js": JS for n in ("app", "util", "client", "charts", "live", "alerts", "hosts", "tls", "response", "history", "flows")},
 }
 EXPECTED_HEADERS = {
     "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cross-origin-resource-policy": "same-origin",

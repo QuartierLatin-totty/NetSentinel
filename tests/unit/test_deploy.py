@@ -104,3 +104,15 @@ def test_systemd_analyze_accepts_the_unit_syntax(tmp_path) -> None:
         problems = [ln for ln in (proc.stdout + proc.stderr).splitlines()
                     if ln.strip() and "is not executable" not in ln and "No such file" not in ln]
         assert not problems, problems
+
+
+def test_units_have_a_memory_safety_net_well_above_the_documented_peak() -> None:
+    """安全網(MemoryMax)は、ふつうには届かない高さにする(docs/install.md の最悪値: core 約 220 MB・agent 約 46 MB の 2 倍以上)。"""
+    def mb(v: str) -> int:
+        assert v.endswith("M")
+        return int(v[:-1])
+
+    core, agent = unit("netsentinel.service"), unit("netsentinel-agent.service")
+    assert 440 <= mb(core["MemoryMax"][0]) <= 1000 and mb(core["MemoryHigh"][0]) < mb(core["MemoryMax"][0])
+    assert 100 <= mb(agent["MemoryMax"][0]) <= 300 and mb(agent["MemoryHigh"][0]) < mb(agent["MemoryMax"][0])
+    assert core["Restart"] == ["on-failure"]  # 上限で止められたら、戻す(履歴は DB から読み戻される)

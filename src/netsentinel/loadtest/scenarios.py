@@ -8,7 +8,11 @@
   syn_flood  送信元を偽装した SYN だけが無限に来る(応答なしフローの上限・追い出し)
   scan       1 つの送信元が、多数のホスト・ポートに SYN(ポートスキャン)
   dns_dga    ランダムな名前の DNS 問い合わせ(上位集計・DNS 統計の上限)
+  tls        短い TLS 接続(SYN→ClientHello→…)。ClientHello は 1 パケット 70% / 2 分割 20% / 3 分割で順序入れ替え 10%(Step 19)
+  tls_flood  先頭だけで「続きがある」と宣言する偽の ClientHello が、送信元を偽装して無限に来る(再構成の上限。Step 19)
   mixed      上のうち steady / churn / dns_dga / syn_flood を 40:30:20:10 で混ぜる
+  saturate   すべての上限を同時に埋めにいく(Step 23): 確立済み 2.5 万本・偽装 SYN・5,000 台からの DNS・TLS・偽の ClientHello・
+             短い接続の連続・ポートスキャン。メモリの「最悪の合計」を測るためのもの(1.5M フレーム以上で上限に届く)
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ import random
 from collections.abc import Callable, Iterator
 
 from netsentinel.core.models import Direction, LinkType, RawFrame
-from netsentinel.loadtest.frames import ACK, FIN, PSH, SYN, dns_query, ip4, tcp_frame, udp_frame
+from netsentinel.loadtest.frames import ACK, FIN, PSH, SYN, dns_query, ip4, tcp_frame, tls_client_hello, udp_frame
 
 _NS = 1_000_000_000
 _IFINDEX = 2
@@ -95,12 +99,46 @@ def scan(count: int, *, pps: int = 2000, seed: int = 4,  # noqa: ARG001 - 他の
 _ALPHA = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 
-def dns_dga(count: int, *, pps: int = 2000, seed: int = 5, start_ns: int = 1_700_000_000 * _NS) -> Iterator[RawFrame]:
+def dns_dga(count: int, *, pps: int = 2000, seed: int = 5, start_ns: int = 1_700_000_000 * _NS, clients: int = 20) -> Iterator[RawFrame]:
     rnd, tick = random.Random(seed), _clock(start_ns, pps)
     resolver = ip4(SERVER_NET + 53)
     for i in range(count):
         name = "".join(rnd.choice(_ALPHA) for _ in range(rnd.randrange(8, 20))) + rnd.choice((".com", ".net", ".xyz"))
-        yield _frame(tick(), udp_frame(ip4(CLIENT_NET + 1 + i % 20), resolver, 30000 + i % 30000, 53, dns_query(i, name)))
+        yield _frame(tick(), udp_frame(ip4(CLIENT_NET + 1 + i % clients), resolver, 30000 + i % 30000, 53, dns_query(i, name)))
+
+
+def tls(count: int, *, pps: int = 2000, seed: int = 7, start_ns: int = 1_700_000_000 * _NS) -> Iterator[RawFrame]:
+    rnd, tick = random.Random(seed), _clock(start_ns, pps)
+    n = 0
+    while count > 0:
+        c, s = ip4(CLIENT_NET + 1 + rnd.randrange(5000)), ip4(SERVER_NET + 1 + rnd.randrange(200))
+        cp, seq = 1024 + (n % 60000), 1000 + rnd.randrange(1 << 20)
+        n += 1
+        kind = rnd.random()
+        hello = tls_client_hello("".join(rnd.choice(_ALPHA) for _ in range(rnd.randrange(5, 15))) + rnd.choice((".com", ".net", ".org")),
+                                 padding=0 if kind < 0.7 else 2300 if kind < 0.9 else 3200)
+        if kind < 0.7:
+            segs = [(0, hello)]
+        elif kind < 0.9:
+            segs = [(0, hello[:1400]), (1400, hello[1400:])]
+        else:
+            segs = [(0, hello[:1300]), (2600, hello[2600:]), (1300, hello[1300:2600])]  # 3 分割、最後が先に届く
+        pkts = [tcp_frame(c, s, cp, 443, SYN), tcp_frame(s, c, 443, cp, SYN | ACK), tcp_frame(c, s, cp, 443, ACK)]
+        pkts += [tcp_frame(c, s, cp, 443, PSH | ACK, part, seq=seq + off) for off, part in segs]
+        pkts += [tcp_frame(s, c, 443, cp, PSH | ACK, PAYLOAD), tcp_frame(c, s, cp, 443, FIN | ACK), tcp_frame(s, c, 443, cp, FIN | ACK)]
+        for data in pkts:
+            if count <= 0:
+                return
+            yield _frame(tick(), data)
+            count -= 1
+
+
+def tls_flood(count: int, *, pps: int = 2000, seed: int = 8, start_ns: int = 1_700_000_000 * _NS) -> Iterator[RawFrame]:
+    rnd, tick = random.Random(seed), _clock(start_ns, pps)
+    victim = ip4(SERVER_NET + 10)
+    head = tls_client_hello("flood.example", padding=3000)[:1400]  # 宣言は 3 KB 超、届くのは先頭 1400 バイトだけ
+    for _ in range(count):
+        yield _frame(tick(), tcp_frame(ip4(rnd.getrandbits(32) | 0x01000000), victim, rnd.randrange(1024, 65536), 443, PSH | ACK, head))
 
 
 def mixed(count: int, *, pps: int = 2000, seed: int = 6, start_ns: int = 1_700_000_000 * _NS) -> Iterator[RawFrame]:
@@ -115,6 +153,19 @@ def mixed(count: int, *, pps: int = 2000, seed: int = 6, start_ns: int = 1_700_0
         yield _frame(tick(), frame.data)
 
 
+def saturate(count: int, *, pps: int = 2000, seed: int = 9, start_ns: int = 1_700_000_000 * _NS) -> Iterator[RawFrame]:
+    """すべての上限を同時に埋めにいく(メモリの最悪の合計を測る)。mixed と同じく、時刻はその都度つけ直す。"""
+    rnd, tick = random.Random(seed), _clock(start_ns, pps)
+    parts = [(steady(count, pps=pps, seed=seed, flows=25_000), 30), (churn(count, pps=pps, seed=seed + 1), 15),
+             (syn_flood(count, pps=pps, seed=seed + 2), 20), (dns_dga(count, pps=pps, seed=seed + 3, clients=5000), 15),
+             (tls(count, pps=pps, seed=seed + 4), 10), (tls_flood(count, pps=pps, seed=seed + 5), 5), (scan(count, pps=pps, seed=seed + 6), 5)]
+    weights = [w for _, w in parts]
+    iters = [it for it, _ in parts]
+    for _ in range(count):
+        frame = next(rnd.choices(iters, weights)[0])
+        yield _frame(tick(), frame.data)
+
+
 SCENARIOS: dict[str, Callable[..., Iterator[RawFrame]]] = {
-    "steady": steady, "churn": churn, "syn_flood": syn_flood, "scan": scan, "dns_dga": dns_dga, "mixed": mixed,
+    "steady": steady, "churn": churn, "syn_flood": syn_flood, "scan": scan, "dns_dga": dns_dga, "tls": tls, "tls_flood": tls_flood, "mixed": mixed, "saturate": saturate,
 }

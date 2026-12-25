@@ -6,7 +6,7 @@ import random
 import string
 
 import dns_builders as dnsb
-from detect_builders import Sink, ctx, dns_nx_pkt, dns_pkt, dns_query_pkt
+from detect_builders import Sink, ctx, cut, dns_nx_pkt, dns_pkt, dns_query_pkt
 
 from netsentinel.core.models import Direction, Severity
 from netsentinel.detect.config import DnsAnomalyConfig
@@ -229,3 +229,52 @@ def test_a_normal_day_of_dns_raises_nothing() -> None:
             feed(d, [dns_nx_pkt(t + 0.01, c, rnd.choice(hosts) + ".localdomain")])
     d.close()
     assert sink.alerts == []
+
+
+# ---------------------------------------------------------------- キャプチャの切り詰め(snaplen)
+# 実際のキャプチャは snaplen で切れる。既定が 256 だったころ、長い名前は切れて黙って見逃された(Step 15)。
+def long_tunnel_name(rnd: random.Random, n: int) -> str:
+    """全体が n 文字の、63 文字以下のラベルをつないだ名前(DNS の上限は 253 文字)。"""
+    labels, used = [], 0
+    while used < n - 12:
+        k = min(60, n - 12 - used)
+        labels.append("".join(rnd.choice("abcdefghijklmnopqrstuvwxyz234567") for _ in range(k)))
+        used += k + 1
+    return ".".join(labels) + ".tun.io"
+
+
+def long_queries(snaplen: int, n_chars: int):
+    rnd = random.Random(7)
+    pairs = [dns_query_pkt(1 + i * 0.5, CLIENT, long_tunnel_name(rnd, n_chars)) for i in range(40)]
+    return [cut(p, snaplen) for p in pairs]
+
+
+def test_long_tunnel_names_are_detected_when_the_capture_is_long_enough() -> None:
+    for n_chars in (130, 200, 220, 250):
+        d, sink = det()
+        feed(d, long_queries(2048, n_chars))
+        assert [a.kind for a in sink.alerts][:1] == ["odd_names"], n_chars
+        assert d.blind == 0
+
+
+def test_names_cut_by_a_short_snaplen_are_counted_as_blind_not_silently_ignored() -> None:
+    d, sink = det()
+    feed(d, long_queries(256, 250))
+    assert sink.alerts == []  # 名前が読めないので検知できない(これ自体は避けられない)
+    assert d.blind == 40  # しかし「読めなかった」ことは数える
+
+
+def test_a_name_that_fits_in_the_snaplen_is_not_blind() -> None:
+    d, _sink = det()
+    feed(d, [cut(p, 256) for p in [dns_query_pkt(1 + i, CLIENT, "www.example.com") for i in range(10)]])
+    assert d.blind == 0
+
+
+def test_cut_nxdomain_responses_are_blind_too_but_cut_answers_of_other_responses_are_not() -> None:
+    d, _sink = det()
+    rnd = random.Random(3)
+    feed(d, [cut(dns_nx_pkt(1, CLIENT, long_tunnel_name(rnd, 250)), 80)])
+    assert d.blind == 1
+    ok = dnsb.header(2, qr=1, qd=1, an=1) + dnsb.question(dnsb.name("a.example.com")) + dnsb.record(dnsb.name("a.example.com"), 1, dnsb.a_rdata("192.0.2.1"))
+    feed(d, [cut(dns_pkt(2, "10.0.0.1", CLIENT, ok, sport=53, dport=40000), 14 + 20 + 8 + 12 + 20)])  # 問い合わせ名は読める。答えだけ切れた
+    assert d.blind == 1

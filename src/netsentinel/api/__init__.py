@@ -5,7 +5,7 @@
 
 from netsentinel.api.auth import TokenAuth, new_token, write_token_file
 from netsentinel.api.hub import SnapshotHub
-from netsentinel.api.routes import ApiContext
+from netsentinel.api.routes import Analysis, ApiContext
 from netsentinel.api.server import ApiServer
 
-__all__ = ["ApiContext", "ApiServer", "SnapshotHub", "TokenAuth", "new_token", "write_token_file"]
+__all__ = ["Analysis", "ApiContext", "ApiServer", "SnapshotHub", "TokenAuth", "new_token", "write_token_file"]

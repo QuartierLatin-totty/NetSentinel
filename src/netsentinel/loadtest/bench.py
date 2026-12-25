@@ -13,20 +13,20 @@ agent と IPC は含まない(それは agent 側の測定。docs/performance.md
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 
+from netsentinel.config.schema import AppConfig
 from netsentinel.core.errors import SourceExhausted
 from netsentinel.core.models import FrameBatch, FrameSourceStats, RawFrame
-from netsentinel.detect import DetectConfig
 from netsentinel.flow import FlowConfig
 from netsentinel.loadtest.scenarios import SCENARIOS
 from netsentinel.pipeline import Pipeline
 from netsentinel.service.monitor import Monitor
 from netsentinel.service.procstats import read_process_stats
-from netsentinel.stats import StatsConfig
 
 BATCH = 256
 
@@ -97,17 +97,21 @@ class BenchResult:
         return {**asdict(self), "pps": round(self.pps), "ok": self.ok}
 
 
-def run_scenario(name: str, count: int, *, pps: int = 2000, flow_config: FlowConfig | None = None,
-                 max_rss_growth_mb: float = 200.0, max_rss_drift_mb: float = 30.0, sample_interval_s: float = 0.05, detect: bool = True, **scenario_kwargs: object) -> BenchResult:
+def run_scenario(name: str, count: int, *, pps: int = 2000, flow_config: FlowConfig | None = None, profile: AppConfig | None = None,
+                 max_rss_growth_mb: float = 200.0, max_rss_drift_mb: float = 30.0, max_rss_mb: float | None = None, sample_interval_s: float = 0.05,
+                 detect: bool = True, tls: bool = True, ja4: bool = True, dns21: bool = True, **scenario_kwargs: object) -> BenchResult:
     if name not in SCENARIOS:
         raise ValueError(f"不明なシナリオ: {name!r}({', '.join(SCENARIOS)})")
     if count < 1:
         raise ValueError("count は 1 以上")
-    fcfg = flow_config or FlowConfig()
-    monitor = Monitor(name, flow_config=fcfg, stats_config=StatsConfig(), wall_clock=False,
-                      detect_config=DetectConfig(enabled=detect))  # 既定は本番と同じ(検知あり)。--no-detect で、検知のコストを引いた値が分かる
+    base = profile or AppConfig()
+    fcfg = flow_config or base.flow
+    d = base.detect  # プロファイルの検知の設定(上限)に、試験のための on / off を重ねる
+    monitor = Monitor(name, flow_config=fcfg, stats_config=base.stats, wall_clock=False,
+                      detect_config=dataclasses.replace(d, enabled=detect, tls=dataclasses.replace(d.tls, enabled=tls), ja4=dataclasses.replace(d.ja4, enabled=tls and ja4),
+                                                        dns_domain=dataclasses.replace(d.dns_domain, enabled=dns21), dns_server=dataclasses.replace(d.dns_server, enabled=dns21)))  # 既定は本番と同じ(検知あり)。--no-detect で、検知のコストを引いた値が分かる
     source = GeneratedSource(SCENARIOS[name](count, pps=pps, **scenario_kwargs))  # type: ignore[arg-type]
-    pipeline = Pipeline(source, [monitor.make_sink()], overflow="block")
+    pipeline = Pipeline(source, [monitor.make_sink()], queue_bytes=base.service.queue_mb * 1024 * 1024, overflow="block")
     monitor.pipeline = pipeline
 
     rss0 = read_process_stats().rss_bytes or 0
@@ -150,7 +154,7 @@ def run_scenario(name: str, count: int, *, pps: int = 2000, flow_config: FlowCon
         internal_errors=internal, consumer_errors=consumer_errors,
         virtual_seconds=count / pps,
     )
-    res.problems = judge(res, pstats.frames_in, pstats.frames_out, max_rss_growth_mb, max_rss_drift_mb)
+    res.problems = judge(res, pstats.frames_in, pstats.frames_out, max_rss_growth_mb, max_rss_drift_mb, max_rss_mb=max_rss_mb)
     return res
 
 
@@ -162,7 +166,7 @@ def _drift_mb(timeline: list[tuple[float, int]], t0: float, t1: float) -> float:
 
 
 def judge(res: BenchResult, frames_in: int, frames_out: int, max_rss_growth_mb: float,
-          max_rss_drift_mb: float = 30.0) -> list[str]:
+          max_rss_drift_mb: float = 30.0, *, max_rss_mb: float | None = None) -> list[str]:
     problems: list[str] = []
     if frames_in != res.frames:
         problems.append(f"流したフレーム数と受け取った数が違う: {res.frames} / {frames_in}")
@@ -176,6 +180,8 @@ def judge(res: BenchResult, frames_in: int, frames_out: int, max_rss_growth_mb: 
         problems.append(f"応答なしフローが上限を超えた: {res.unanswered_peak} > {res.unanswered_max}")
     if res.rss_growth_mb > max_rss_growth_mb:
         problems.append(f"メモリの増加が大きすぎる: +{res.rss_growth_mb:.0f} MB > {max_rss_growth_mb:.0f} MB")
+    if max_rss_mb is not None and res.rss_peak_mb > max_rss_mb:
+        problems.append(f"メモリ(RSS)のピークが目標を超えた: {res.rss_peak_mb:.0f} MB > {max_rss_mb:.0f} MB")
     if res.rss_drift_mb > max_rss_drift_mb:
         problems.append(f"後半でもメモリが増え続けている(リークの疑い): +{res.rss_drift_mb:.0f} MB > {max_rss_drift_mb:.0f} MB")
     if res.internal_errors:

@@ -21,18 +21,25 @@ from typing import Any, Protocol
 
 from netsentinel.core.errors import StorageError
 from netsentinel.core.redact import redact_dsn
+from netsentinel.core.textutil import ascii_lower
 from netsentinel.core.models import (
     PURGE_KINDS,
     TERMINAL_STATUSES,
     ActionRecord,
     Alert,
     AuditEntry,
+    Confidence,
     Counters,
     EndReason,
     FlowQuery,
     FlowRecord,
     HealthEvent,
+    HostHourRow,
+    MAX_SUPPRESSIONS,
     RunInfo,
+    SeenRow,
+    Suppression,
+    TlsRow,
     Severity,
     StorageCounts,
     TcpState,
@@ -348,12 +355,124 @@ class SqlRepository:
     def insert_alerts(self, run_id: int, alerts: Sequence[Alert]) -> int:
         if not alerts:
             return 0
-        data = [(run_id, a.ts_ns, a.detector, a.kind, int(a.severity), a.src, a.dst, a.message, dump_details(a.details)) for a in alerts]
+        data = [(run_id, a.ts_ns, a.detector, a.kind, int(a.severity), a.src, a.dst, a.message, dump_details(a.details), int(a.confidence), a.subject)
+                for a in alerts]
 
         def work(cur: Any) -> int:
-            cur.executemany(self._dialect.convert("INSERT INTO alerts (run_id, ts_ns, detector, kind, severity, src, dst, message, details) "
-                                                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"), data)
+            cur.executemany(self._dialect.convert("INSERT INTO alerts (run_id, ts_ns, detector, kind, severity, src, dst, message, details, confidence, subject) "
+                                                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"), data)
             return len(data)
+
+        return int(self._run(work))
+
+    # ---------------------------------------------------------------- 履歴(Step 18)
+    def upsert_seen(self, rows: Sequence[SeenRow]) -> int:
+        if not rows:
+            return 0
+        data = [(r.host, r.kind, r.value, r.first_ns, r.last_ns) for r in rows]
+        sql = ("INSERT INTO seen_entries (host, kind, value, first_ns, last_ns) VALUES (?, ?, ?, ?, ?) "
+               "ON CONFLICT (host, kind, value) DO UPDATE SET "
+               "first_ns = CASE WHEN excluded.first_ns < seen_entries.first_ns THEN excluded.first_ns ELSE seen_entries.first_ns END, "
+               "last_ns = CASE WHEN excluded.last_ns > seen_entries.last_ns THEN excluded.last_ns ELSE seen_entries.last_ns END")
+
+        def work(cur: Any) -> int:
+            cur.executemany(self._dialect.convert(sql), data)
+            return len(data)
+
+        return int(self._run(work))
+
+    def query_seen(self, limit: int) -> list[SeenRow]:
+        def work(cur: Any) -> list[SeenRow]:
+            rows = self._exec(cur, "SELECT host, kind, value, first_ns, last_ns FROM seen_entries ORDER BY last_ns DESC, host, kind, value LIMIT ?",
+                              (max(limit, 0),)).fetchall()
+            return [SeenRow(str(h), str(k), str(v), int(f), int(la)) for h, k, v, f, la in rows]
+
+        return self._run(work, write=False)  # type: ignore[no-any-return]
+
+    def query_new_seen(self, since_first_ns: int, limit: int, *, host: str | None = None, kind: str | None = None) -> list[SeenRow]:
+        where, params = ["first_ns >= ?"], [since_first_ns]
+        if host is not None:
+            where.append("host = ?")
+            params.append(host)  # type: ignore[arg-type]
+        if kind is not None:
+            where.append("kind = ?")
+            params.append(kind)  # type: ignore[arg-type]
+        sql = ("SELECT host, kind, value, first_ns, last_ns FROM seen_entries WHERE " + " AND ".join(where)
+               + " ORDER BY first_ns DESC, host, kind, value LIMIT ?")
+
+        def work(cur: Any) -> list[SeenRow]:
+            rows = self._exec(cur, sql, (*params, max(limit, 0))).fetchall()
+            return [SeenRow(str(h), str(k), str(v), int(f), int(la)) for h, k, v, f, la in rows]
+
+        return self._run(work, write=False)  # type: ignore[no-any-return]
+
+    def upsert_tls(self, rows: Sequence[TlsRow]) -> int:
+        if not rows:
+            return 0
+        data = [(r.host, r.ja4, r.sni, r.dst, r.first_ns, r.last_ns, r.count) for r in rows]
+        sql = ("INSERT INTO tls_seen (host, ja4, sni, dst, first_ns, last_ns, cnt) VALUES (?, ?, ?, ?, ?, ?, ?) "
+               "ON CONFLICT (host, ja4, sni, dst) DO UPDATE SET "
+               "first_ns = CASE WHEN excluded.first_ns < tls_seen.first_ns THEN excluded.first_ns ELSE tls_seen.first_ns END, "
+               "last_ns = CASE WHEN excluded.last_ns > tls_seen.last_ns THEN excluded.last_ns ELSE tls_seen.last_ns END, "
+               "cnt = CASE WHEN excluded.cnt > tls_seen.cnt THEN excluded.cnt ELSE tls_seen.cnt END")
+
+        def work(cur: Any) -> int:
+            cur.executemany(self._dialect.convert(sql), data)
+            return len(data)
+
+        return int(self._run(work))
+
+    def query_tls(self, limit: int, *, host: str | None = None, ja4: str | None = None, sni: str | None = None) -> list[TlsRow]:
+        where, args = [], []
+        for col, val in (("host", host), ("ja4", ja4), ("sni", sni)):
+            if val is not None:
+                where.append(f"{col} = ?")  # col は上の固定の名前だけ
+                args.append(val)
+        sql = ("SELECT host, ja4, sni, dst, first_ns, last_ns, cnt FROM tls_seen" + (" WHERE " + " AND ".join(where) if where else "")
+               + " ORDER BY last_ns DESC, host, ja4, sni, dst LIMIT ?")
+
+        def work(cur: Any) -> list[TlsRow]:
+            rows = self._exec(cur, sql, (*args, max(limit, 0))).fetchall()
+            return [TlsRow(str(h), str(j), str(s), str(d), int(f), int(la), int(c)) for h, j, s, d, f, la, c in rows]
+
+        return self._run(work, write=False)  # type: ignore[no-any-return]
+
+    def upsert_host_hours(self, rows: Sequence[HostHourRow]) -> int:
+        if not rows:
+            return 0
+        data = [(r.host, r.hour_s, r.ext_out, r.peers) for r in rows]
+        sql = ("INSERT INTO host_hours (host, hour_s, ext_out, peers) VALUES (?, ?, ?, ?) "
+               "ON CONFLICT (host, hour_s) DO UPDATE SET "
+               "ext_out = CASE WHEN excluded.ext_out > host_hours.ext_out THEN excluded.ext_out ELSE host_hours.ext_out END, "
+               "peers = CASE WHEN excluded.peers > host_hours.peers THEN excluded.peers ELSE host_hours.peers END")
+
+        def work(cur: Any) -> int:
+            cur.executemany(self._dialect.convert(sql), data)
+            return len(data)
+
+        return int(self._run(work))
+
+    def query_host_hours(self, since_hour_s: int) -> list[HostHourRow]:
+        def work(cur: Any) -> list[HostHourRow]:
+            rows = self._exec(cur, "SELECT host, hour_s, ext_out, peers FROM host_hours WHERE hour_s >= ? ORDER BY hour_s, host", (since_hour_s,)).fetchall()
+            return [HostHourRow(str(h), int(hs), int(e), int(p)) for h, hs, e, p in rows]
+
+        return self._run(work, write=False)  # type: ignore[no-any-return]
+
+    def _purge_history(self, cutoff_ns: int, limit: int) -> int:
+        """「初めて」の記録(last_ns が古いもの)を先に、残りの枠で、終わってから cutoff を過ぎた 1 時間の要約を消す。"""
+        cutoff_hour = cutoff_ns // _NS - 3600
+
+        def work(cur: Any) -> int:
+            n = max(int(self._exec(cur, "DELETE FROM seen_entries WHERE (host, kind, value) IN (SELECT host, kind, value FROM seen_entries "
+                                        "WHERE last_ns < ? ORDER BY last_ns, host, kind, value LIMIT ?)", (cutoff_ns, limit)).rowcount), 0)
+            if n < limit and self._table_exists(cur, "tls_seen"):
+                n += max(int(self._exec(cur, "DELETE FROM tls_seen WHERE (host, ja4, sni, dst) IN (SELECT host, ja4, sni, dst FROM tls_seen "
+                                             "WHERE last_ns < ? ORDER BY last_ns, host, ja4, sni, dst LIMIT ?)", (cutoff_ns, limit - n)).rowcount), 0)
+            if n < limit:
+                n += max(int(self._exec(cur, "DELETE FROM host_hours WHERE (host, hour_s) IN (SELECT host, hour_s FROM host_hours "
+                                             "WHERE hour_s < ? ORDER BY hour_s, host LIMIT ?)", (cutoff_hour, limit - n)).rowcount), 0)
+            return n
 
         return int(self._run(work))
 
@@ -483,24 +602,66 @@ class SqlRepository:
         return list(self._run(work, write=False))
 
     def query_alerts(self, since_ns: int = 0, limit: int = 100, *, detector: str | None = None, min_severity: int = 0,
-                     addr: str | None = None) -> list[Alert]:
+                     addr: str | None = None, kind: str | None = None, text: str | None = None) -> list[Alert]:
         where, params = ["ts_ns >= ?", "severity >= ?"], [since_ns, min_severity]
+        if kind is not None:
+            where.append("kind = ?")
+            params.append(kind)
+        if text:
+            pat = "%" + ascii_lower(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(LOWER(message) LIKE ? ESCAPE '\\' OR LOWER(subject) LIKE ? ESCAPE '\\')")
+            params += [pat, pat]
         if detector is not None:
             where.append("detector = ?")
             params.append(detector)
         if addr is not None:
-            text = str(ipaddress.ip_address(addr))
+            norm = str(ipaddress.ip_address(addr))
             where.append("(src = ? OR dst = ?)")
-            params += [text, text]
-        sql = ("SELECT ts_ns, detector, kind, severity, src, dst, message, details, run_id FROM alerts WHERE " + " AND ".join(where)
+            params += [norm, norm]
+        sql = ("SELECT ts_ns, detector, kind, severity, src, dst, message, details, run_id, confidence, subject FROM alerts WHERE " + " AND ".join(where)
                + " ORDER BY ts_ns DESC, id DESC LIMIT ?")
         params.append(limit)
 
         def work(cur: Any) -> list[Alert]:
-            return [Alert(int(t), str(d), str(k), Severity(int(sv)), str(s), str(ds), str(m), json.loads(js), int(r))
-                    for t, d, k, sv, s, ds, m, js, r in self._exec(cur, sql, params).fetchall()]
+            return [Alert(int(t), str(d), str(k), Severity(int(sv)), str(s), str(ds), str(m), json.loads(js), int(r), Confidence(int(cf)), str(sj))
+                    for t, d, k, sv, s, ds, m, js, r, cf, sj in self._exec(cur, sql, params).fetchall()]
 
         return list(self._run(work, write=False))
+
+    # ---------------------------------------------------------------- 誤検知の抑止(Step 22)
+    def add_suppression(self, rec: Suppression) -> int:
+        def work(cur: Any) -> int:
+            n = int(self._exec(cur, "SELECT COUNT(*) FROM suppressions WHERE expires_ns > ?", (rec.created_ns,)).fetchone()[0])
+            if n >= MAX_SUPPRESSIONS:
+                return 0  # 上限(下で ValueError にする。work の中の例外は StorageError に包まれるため)
+            return int(self._exec(cur, "INSERT INTO suppressions (created_ns, expires_ns, detector, kind, src, dst, subject, reason, actor) "
+                                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+                                  (rec.created_ns, rec.expires_ns, rec.detector, rec.kind, rec.src, rec.dst, rec.subject, rec.reason, rec.actor)).fetchone()[0])
+
+        new_id = int(self._run(work))
+        if new_id == 0:
+            raise ValueError(f"有効な抑止の規則は、最大 {MAX_SUPPRESSIONS} 件です。不要なものを終わらせてください")
+        return new_id
+
+    def query_suppressions(self, now_ns: int, *, active_only: bool = True, limit: int = 1000) -> list[Suppression]:
+        where = "WHERE created_ns <= ? AND expires_ns > ? " if active_only else ""
+        params: tuple[Any, ...] = ((now_ns, now_ns, max(limit, 0)) if active_only else (max(limit, 0),))
+
+        def work(cur: Any) -> list[Suppression]:
+            rows = self._exec(cur, "SELECT id, created_ns, expires_ns, detector, kind, src, dst, subject, reason, actor FROM suppressions "
+                                   + where + "ORDER BY id DESC LIMIT ?", params).fetchall()
+            return [Suppression(int(i), int(c), int(e), str(d), str(k), str(s), str(ds), str(sj), str(r), str(a)) for i, c, e, d, k, s, ds, sj, r, a in rows]
+
+        return list(self._run(work, write=False))
+
+    def end_suppression(self, suppression_id: int, now_ns: int) -> bool:
+        def work(cur: Any) -> bool:
+            # 期限を now にする(ただし created より後)。有効なもの(いま期限内)だけが対象
+            n = self._exec(cur, "UPDATE suppressions SET expires_ns = CASE WHEN ? > created_ns THEN ? ELSE created_ns + 1 END "
+                                "WHERE id = ? AND created_ns <= ? AND expires_ns > ?", (now_ns, now_ns, suppression_id, now_ns, now_ns)).rowcount
+            return int(n) > 0
+
+        return bool(self._run(work))
 
     # ---------------------------------------------------------------- 保存期間
     def purge_batch(self, kind: str, cutoff_ns: int, limit: int) -> int:
@@ -519,6 +680,8 @@ class SqlRepository:
             sql, params = ("DELETE FROM alerts WHERE id IN (SELECT id FROM alerts WHERE ts_ns < ? ORDER BY ts_ns, id LIMIT ?)", (cutoff_ns, limit))
         elif kind == "response":
             return self._purge_response(cutoff_ns, limit)
+        elif kind == "history":
+            return self._purge_history(cutoff_ns, limit)
         else:
             sql, params = ("DELETE FROM runs WHERE id IN (SELECT id FROM runs WHERE ended_ns IS NOT NULL AND ended_ns < ? "
                            "AND NOT EXISTS (SELECT 1 FROM flows f WHERE f.run_id = runs.id) "
@@ -541,6 +704,9 @@ class SqlRepository:
                 n += max(int(self._exec(cur, f"DELETE FROM response_actions WHERE id IN (SELECT id FROM response_actions WHERE updated_ns < ? "
                                              f"AND status IN ({terminal}) ORDER BY updated_ns, id LIMIT ?)",
                                         (cutoff_ns, *TERMINAL_STATUSES, limit - n)).rowcount), 0)
+            if n < limit and self._table_exists(cur, "suppressions"):
+                n += max(int(self._exec(cur, "DELETE FROM suppressions WHERE id IN (SELECT id FROM suppressions WHERE expires_ns < ? ORDER BY expires_ns, id LIMIT ?)",
+                                        (cutoff_ns, limit - n)).rowcount), 0)
             return n
 
         return int(self._run(work))
@@ -555,7 +721,7 @@ class SqlRepository:
 
             ver = max((v for v, _, _ in self._applied(cur)), default=0)
             return StorageCounts(n("runs"), n("flows"), n("traffic_minutes"), n("health_events"), ver, n("alerts") if ver >= 2 else 0,
-                                 n("response_actions") if ver >= 3 else 0)
+                                 n("response_actions") if ver >= 3 else 0, n("seen_entries") if ver >= 5 else 0, n("host_hours") if ver >= 5 else 0, n("tls_seen") if ver >= 6 else 0)
 
         return self._run(work, write=False)
 

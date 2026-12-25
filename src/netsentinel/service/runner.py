@@ -48,6 +48,8 @@ from netsentinel.service.systemd import Notifier
 from netsentinel.storage import MemoryRepository, PostgresConnector, SqlRepository, SqliteConnector
 from netsentinel.response.client import ResponderClient
 from netsentinel.response.manager import ResponseManager
+from netsentinel.service.analysis import build_analysis
+from netsentinel.service.suppress_sync import SuppressionSync
 from netsentinel.storage.retention import Purger, RetentionPolicy
 from netsentinel.storage.traffic import TrafficPersister
 from netsentinel.storage.writer import StorageWriter
@@ -58,6 +60,7 @@ log = logging.getLogger("netsentinel.service")
 # 1 回の API 応答(数十回の切り替えが要る)に 0.3〜0.9 秒かかった(Step 12 の負荷試験)。1 ms にすると約 0.06 秒に縮み、
 # 取り込みの速さは変わらなかった(27.2k → 27.2k フレーム/秒)。docs/performance.md
 SWITCH_INTERVAL_S = 0.001
+HISTORY_FLUSH_S = 60.0  # 履歴(「初めて」の記録・1 時間の要約)を保存に回す間隔(秒)
 
 
 def _version() -> str:
@@ -145,6 +148,8 @@ class Service:
         self.monitor: Monitor | None = None
         self.writer: StorageWriter | None = None
         self.purger: Purger | None = None
+        self.suppress_sync: SuppressionSync | None = None
+        self._history_next = 0.0  # 次に、履歴(「初めて」の記録・1 時間の要約)を保存に回す時刻(monotonic)
         self.recorder: HealthEventRecorder | None = None
         self.response: ResponseManager | None = None
         self.repo: Repository | None = None
@@ -190,6 +195,58 @@ class Service:
             run_id = None
         return StorageWriter(repo, run_id, prepare=prepare, flush_interval_s=st.flush_interval_s, batch_size=st.batch_size, queue_max=st.queue_max,
                              overflow="block" if self._pcap is not None else "drop")
+
+    def _load_history(self) -> tuple[list[Any], list[Any]] | None:
+        """前の起動までの「初めて」の記録と 1 時間の要約を DB から読む(再起動をまたいで、学習を続けるため)。読めなければ、空から始める。"""
+        d = self.cfg.detect
+        if self.repo is None or not d.enabled or not d.history.enabled or not self.cfg.storage.store_history:
+            return None
+        try:
+            window_s = d.baseline.window_hours * 3600
+            since_hour = self._clock_ns() // 1_000_000_000 // 3600 * 3600 - window_s
+            seen = self.repo.query_seen(d.history.max_entries)
+            hours = self.repo.query_host_hours(since_hour)
+        except StorageError as exc:
+            log.warning("履歴(「初めて」の記録)を DB から読めませんでした。空から始めます(学習をやり直します): %s", exc)
+            return None
+        log.info("履歴を読み込みました: 「初めて」の記録 %d 件 / 1 時間の要約 %d 件", len(seen), len(hours))
+        return seen, hours
+
+    def _load_tls(self) -> list[Any] | None:
+        """前の起動までの TLS クライアントの記録(JA4・SNI・宛先)を DB から読む。履歴と同じ設定([storage] store_history)に従う。"""
+        d = self.cfg.detect
+        if self.repo is None or not d.enabled or not d.history.enabled or not d.tls.enabled or not self.cfg.storage.store_history:
+            return None
+        try:
+            rows = self.repo.query_tls(d.tls.max_entries)
+        except StorageError as exc:
+            log.warning("TLS クライアントの記録を DB から読めませんでした。空から始めます: %s", exc)
+            return None
+        log.info("TLS クライアントの記録を読み込みました: %d 件", len(rows))
+        return rows
+
+    def _flush_history(self, monitor: Monitor, *, final: bool = False) -> None:
+        """未保存の履歴を、書き込み層に渡す(解析と同じ排他のもとで取り出すだけ。DB には書かない)。"""
+        w = self.writer
+        if w is None or monitor.detect is None or not self.cfg.storage.store_history:
+            return
+        now = time.monotonic()
+        if not final and now < self._history_next:
+            return
+        self._history_next = now + HISTORY_FLUSH_S
+        while True:
+            with monitor.locked():
+                seen, hours = monitor.detect.take_history(5000)
+            for r in seen:
+                w.add_seen(r)
+            for h in hours:
+                w.add_hour(h)
+            with monitor.locked():
+                tls = monitor.detect.take_tls(5000)
+            for t in tls:
+                w.add_tls(t)
+            if (len(seen) < 5000 and len(tls) < 5000) or not final:  # 終了時だけは、残りを全部出す(通常の周期では、次の周期に回す)
+                break
 
     def _facts_kw(self) -> dict[str, Any]:
         return {"facts": self._response_facts} if self._response_facts is not None else {}
@@ -269,15 +326,17 @@ class Service:
             flow_config=dataclasses.replace(cfg.flow, loopback_ifindexes=loopback), health_config=cfg.health,
             clock=self._clock_ns, flow_exporters=exporters, storage_probe=probe if writer is not None else None,
             detect_config=cfg.detect, on_alert=on_alert,
-            extra_disabled=response.health_disabled if response is not None else None)
+            extra_disabled=response.health_disabled if response is not None else None, history_rows=self._load_history(), tls_rows=self._load_tls())
         self.monitor = monitor
         recorder = HealthEventRecorder(writer.add_event) if writer is not None and st.store_events else None
         self.recorder = recorder
         persister = TrafficPersister(monitor.traffic, writer.add_traffic, st.traffic_grace_s) if writer is not None and st.store_traffic else None
         if self.repo is not None and not replay:
             r = st.retention
-            self.purger = Purger(self.repo, RetentionPolicy(r.flows_days, r.traffic_days, r.events_days, r.alerts_days, r.response_days), interval_s=st.purge_interval_s,
+            self.purger = Purger(self.repo, RetentionPolicy(r.flows_days, r.traffic_days, r.events_days, r.alerts_days, r.response_days, r.history_days), interval_s=st.purge_interval_s,
                                  batch=st.purge_batch, clock_ns=self._clock_ns)
+            if monitor.detect is not None:
+                self.suppress_sync = SuppressionSync(self.repo, monitor.detect.set_suppressions, clock_ns=self._clock_ns)  # 誤検知の規則(CLI で記録)を反映
 
         source: Any = None
         error: list[BaseException] = []
@@ -291,7 +350,7 @@ class Service:
             self._start_api(monitor, writer)
             source, stopper = self._make_source(loopback_names)
             self.source = source
-            pipeline = Pipeline(source, [monitor.make_sink()], overflow="block" if replay else "drop", stopper=stopper)
+            pipeline = Pipeline(source, [monitor.make_sink()], queue_bytes=cfg.service.queue_mb * 1024 * 1024, overflow="block" if replay else "drop", stopper=stopper)
             self.pipeline = pipeline
             monitor.pipeline = pipeline
 
@@ -366,8 +425,15 @@ class Service:
         def recent_alerts(n: int) -> list[Alert]:
             return monitor.detect.recent(n) if monitor.detect is not None else []
 
+        def recent_tls(n: int, host: str | None, ja4: str | None, sni: str | None) -> list[Any]:
+            if monitor.detect is None:
+                return []
+            with monitor.locked():
+                return monitor.detect.tls_rows(n, host, ja4, sni)
+
         ctx = ApiContext(hub=hub, repo=self.repo, active_flows=active, status=status, clock_ns=self._clock_ns,
-                         recent_alerts=recent_alerts, detect_enabled=monitor.detect is not None,
+                         recent_alerts=recent_alerts, recent_tls=recent_tls, detect_enabled=monitor.detect is not None,
+                         analysis=build_analysis(self.cfg.detect),
                          response_repo=self.response.repo if self.response is not None else None)
         api = ApiServer(self.cfg.api, ctx, self._token)
         api.start()  # bind できなければ ApiError(取り込みを始める前に失敗する)
@@ -416,6 +482,7 @@ class Service:
         if persister is not None:
             with monitor.locked():
                 persister.tick(view.stats.now_ns)
+        self._flush_history(monitor)
 
     def _log_stats(self, view: MonitorView, writer: StorageWriter | None) -> None:
         t = view.stats.totals
@@ -464,6 +531,10 @@ class Service:
                         persister.finish()
 
                 step("通信量の確定", finish_traffic)
+        if monitor is not None:
+            step("履歴の確定", lambda: self._flush_history(monitor, final=True))
+        if self.suppress_sync is not None:
+            step("誤検知の規則の反映の停止", self.suppress_sync.close)
         if self.purger is not None:
             step("削除スレッドの停止", self.purger.close)
         if writer is not None:

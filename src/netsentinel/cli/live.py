@@ -34,6 +34,7 @@ from typing import Any
 
 from netsentinel.bpf import FrameFilter
 from netsentinel.cli.live_render import LiveView, render_json, render_plain, render_screen
+from netsentinel.config.schema import MONITOR_SNAPLEN
 from netsentinel.core.errors import AgentError, FilterError, IpcError, NetSentinelError, PcapError
 from netsentinel.core.models import Direction, RawFrame
 from netsentinel.ipc.client import IpcFrameSource
@@ -56,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     src.add_argument("--pcap", type=Path, help="pcap / pcapng ファイルを再生する(特権不要)")
     p.add_argument("-c", "--config", type=Path, default=None, help="設定ファイル(TOML)。[flow] [stats] [health] の値を使う(省略すると既定値)")
     p.add_argument("-f", "--filter", dest="expression", default=None, help="BPF 式")
-    p.add_argument("--snaplen", type=int, default=None, help="1 フレームあたりの取得バイト数(agent の既定なら省略)")
+    p.add_argument("--snaplen", type=int, default=MONITOR_SNAPLEN, help=f"1 フレームあたりの取得バイト数(既定 {MONITOR_SNAPLEN}。agent の --max-snaplen 以下)")
     p.add_argument("--run-dir", type=Path, default=Path(os.environ.get("NETSENTINEL_RUN_DIR", DEFAULT_RUN_DIR)))
     p.add_argument("--agent-uid", type=int, action="append", dest="agent_uids", help="agent を動かしているユーザーの uid(複数可)")
     p.add_argument("--speed", type=float, default=None, help="--pcap の再生速度(1 = 記録と同じ速さ。省略 = 一気に)")

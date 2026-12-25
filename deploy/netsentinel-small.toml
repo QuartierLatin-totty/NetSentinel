@@ -1,0 +1,20 @@
+# NetSentinel 小型プロファイル: 覚えておく量(メモリの上限)だけを小さくした設定。
+# 検知器の種類としきい値は既定のまま。agent 側は起動引数 --ring-mb 8 にする(docs/performance.md 3.12)。
+# 取りこぼしを避けたいときは、まず [service] queue_mb と [flow] max_flows を戻す(メモリは増える)。
+
+[service]
+queue_mb = 8                  # 解析待ちのフレームの上限(既定 16)
+
+[flow]
+max_flows = 20000             # 同時に追うフローの上限(既定 50000)
+max_unanswered = 10000        # うち、応答のないもの(既定 25000)
+
+[storage]
+queue_max = 5000              # DB が止まっているときに溜める行数の上限(既定 20000)
+
+[detect.history]
+max_entries = 10000           # 「初めて」の記録(既定 50000)
+max_per_host = 4000            # 1 台あたりの上限(既定 20000)
+
+[detect.tls]
+max_entries = 5000            # JA4 の記録(既定 20000)

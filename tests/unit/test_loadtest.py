@@ -436,3 +436,105 @@ def test_bench_runs_with_and_without_detection_and_the_json_flag_is_passed_to_ch
     assert with_det.ok and without.ok and with_det.analysed == without.analysed  # 検知は読み取り専用: 解析した数は変わらない
     args = bench_cli.build_parser().parse_args(["--no-detect"])
     assert args.no_detect and not bench_cli.build_parser().parse_args([]).no_detect
+
+
+# ---------------------------------------------------------------- Step 23: プロファイル・RSS の絶対値・サービス全体での測定
+def test_judge_flags_the_absolute_rss_peak_only_when_a_limit_is_given() -> None:
+    res = _res(rss_peak_mb=251.0)
+    assert judge(res, 100, 100, 200.0, 30.0) == []  # 指定しなければ見ない(従来どおり)
+    assert any("ピーク" in p for p in judge(res, 100, 100, 200.0, 30.0, max_rss_mb=250.0))
+    assert judge(_res(rss_peak_mb=250.0), 100, 100, 200.0, 30.0, max_rss_mb=250.0) == []  # 境界は含む
+
+
+def test_run_scenario_uses_the_profiles_queue_budget_and_flow_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from netsentinel.config.profiles import profile_config
+    from netsentinel.loadtest import bench as bench_mod
+    seen: list[int | None] = []
+    real = bench_mod.Pipeline
+
+    def spy(*a, **k):  # type: ignore[no-untyped-def]
+        seen.append(k.get("queue_bytes"))
+        return real(*a, **k)
+
+    monkeypatch.setattr(bench_mod, "Pipeline", spy)
+    run_scenario("steady", 500)
+    res = run_scenario("syn_flood", 3000, profile=profile_config("small"))
+    assert seen == [16 * 1024 * 1024, 8 * 1024 * 1024]
+    assert res.flows_max == 20_000 and res.unanswered_max == 10_000 and res.ok, res.problems
+
+
+def test_cli_bench_profile_small_sets_the_flow_limits_and_explicit_flags_win(capsys: pytest.CaptureFixture[str]) -> None:
+    assert bench_cli.main(["-s", "steady", "-n", "2000", "--profile", "small", "--no-isolate", "--json"]) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert (d["flows_max"], d["unanswered_max"]) == (20_000, 10_000)
+    assert bench_cli.main(["-s", "steady", "-n", "2000", "--profile", "small", "--max-flows", "5000", "--no-isolate", "--json"]) == 0
+    d = json.loads(capsys.readouterr().out)
+    assert (d["flows_max"], d["unanswered_max"]) == (5000, 5000)  # 応答なしの上限は、フロー表より大きくしない
+
+
+def test_cli_bench_max_rss_mb_fails_when_the_peak_is_above_it(capsys: pytest.CaptureFixture[str]) -> None:
+    assert bench_cli.main(["-s", "steady", "-n", "2000", "--no-isolate", "--max-rss-mb", "5"]) == 1
+    assert "ピークが目標を超えた" in capsys.readouterr().out
+    assert bench_cli.main(["-s", "steady", "-n", "2000", "--no-isolate", "--max-rss-mb", "5000"]) == 0
+
+
+@pytest.mark.parametrize("argv", [["--profile", "huge"], ["--max-flows", "0"], ["--max-unanswered", "0"]])
+def test_cli_bench_profile_and_limit_usage_errors(argv: list[str]) -> None:
+    assert bench_cli.main(["-s", "steady", "-n", "10", "--no-isolate", *argv]) == 2
+
+
+def test_service_bench_runs_the_real_service_and_stores_what_it_saw(tmp_path: Path) -> None:
+    from netsentinel.loadtest.service_bench import run_service_scenario
+    res = run_service_scenario("churn", 12_000)
+    assert res.ok, res.problems
+    assert res.analysed == res.frames == 12_000 and res.frames_dropped == 0
+    assert res.rss_peak_mb > res.rss_start_mb > 0
+
+
+def test_service_bench_saves_flows_to_sqlite(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DB への書き込み層まで通っていること(Monitor だけを測る bench では見えない部分)。TemporaryDirectory が消える前に、run の最後で数える。"""
+    from netsentinel.config.schema import AppConfig
+    from netsentinel.core.models import FlowQuery
+    from netsentinel.loadtest import service_bench as sb
+    from netsentinel.storage import SqlRepository, SqliteConnector
+    seen: dict[str, int] = {}
+    real = sb._SyntheticService.run
+
+    def run(self):  # type: ignore[no-untyped-def]
+        rc = real(self)
+        repo = SqlRepository(SqliteConnector(self.cfg.storage.path))
+        repo.migrate()
+        seen["flows"] = len(repo.query_flows(FlowQuery(limit=10_000)))
+        repo.close()
+        return rc
+
+    monkeypatch.setattr(sb._SyntheticService, "run", run)
+    res = sb.run_service_scenario("churn", 12_000, base=AppConfig())
+    assert res.ok and seen["flows"] != 0
+
+
+def test_service_bench_rejects_bad_arguments() -> None:
+    from netsentinel.loadtest.service_bench import run_service_scenario
+    with pytest.raises(ValueError, match="不明なシナリオ"):
+        run_service_scenario("nope", 10)
+    with pytest.raises(ValueError, match="1 以上"):
+        run_service_scenario("steady", 0)
+
+
+def test_cli_bench_service_flag_is_passed_to_children_and_runs_in_process(capsys: pytest.CaptureFixture[str]) -> None:
+    assert bench_cli.main(["-s", "churn", "-n", "6000", "--service", "--no-isolate", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+    args = bench_cli.build_parser().parse_args(["--service", "--profile", "small", "--max-rss-mb", "100"])
+    assert args.service and args.profile == "small" and args.max_rss_mb == 100.0
+
+
+def test_saturate_touches_every_kind_of_traffic_that_fills_a_limit() -> None:
+    frames = list(SCENARIOS["saturate"](300_000, pps=2000))
+    sums = [summarize(f) for f in frames]
+    protos = {s.proto for s in sums}
+    assert protos == {6, 17}  # TCP と UDP(DNS)
+    dns_clients = {s.src_ip for s in sums if s.proto == 17}
+    assert len(dns_clients) > 1000  # 5,000 台からの DNS(dns_dga の既定の 20 台ではない)
+    syn_only = {s.src_ip for s in sums if s.proto == 6 and s.tcp_flags == TCP_SYN}
+    assert len(syn_only) > 10_000  # 偽装した送信元
+    assert any(f.cap_len > 1400 for f in frames)  # 偽の ClientHello(大きいフレーム)も混ざる

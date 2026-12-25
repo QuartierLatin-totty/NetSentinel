@@ -386,3 +386,54 @@ def test_analysis_failure_is_reported_in_health_but_the_service_keeps_running(pc
     assert svc.run() == 0
     assert svc.pipeline.stats().sink_errors  # 失敗は数えられ、他のバッチは処理された
     assert svc.monitor.traffic.totals().packets > 0
+
+
+# ---------------------------------------------------------------- 履歴(「初めて」の記録・1 時間の要約。Step 18)
+@pytest.fixture
+def wan_pcap(tmp_path: Path) -> Path:
+    """内部(10.0.0.5)が外部(198.51.100.7)へ接続して、応答がある通信(= 「初めて」の記録になる)。"""
+    def pkt(t: float, src: str, dst: str, sport: int, dport: int, flags: int, d: Direction):
+        return frame(t, ab.ethernet(ab.ipv4(6, ab.tcp(sport, dport, flags=flags, src_ip=ab.ipaddress.ip_address(src).packed,
+                                                       dst_ip=ab.ipaddress.ip_address(dst).packed), src, dst), 0x0800), d)
+
+    path = tmp_path / "wan.pcapng"
+    with PcapNgWriter(path) as w:
+        for i in range(5):
+            t = T0_WAN + i
+            w.write(pkt(t, "10.0.0.5", "198.51.100.7", 40000 + i, 443, 0x02, Direction.OUT))
+            w.write(pkt(t + 0.01, "198.51.100.7", "10.0.0.5", 443, 40000 + i, 0x12, Direction.IN))
+            w.write(pkt(t + 0.02, "10.0.0.5", "198.51.100.7", 40000 + i, 443, 0x10, Direction.OUT))
+    return path
+
+
+T0_WAN = 1_700_000_000.0
+
+
+def test_history_is_saved_at_shutdown_and_loaded_by_the_next_run(wan_pcap) -> None:
+    repo = MemoryRepository()
+    cfg = AppConfig(logging=QUIET, storage=StorageSection(backend="memory", flush_interval_s=0.05))
+    svc = Service(cfg, repo=repo, pcap=wan_pcap, install_signals=False)
+    assert svc.run() == 0
+    first = {(r.host, r.kind, r.value): r for r in repo.query_seen(10_000)}
+    assert ("10.0.0.5", "peer", "198.51.100.7") in first and ("10.0.0.5", "port", "443/tcp") in first and ("10.0.0.5", "host", "") in first
+    assert repo.counts().host_hours == 1 and svc.writer.stats().written_history > 0 and svc.writer.stats().lost == 0  # 終了時に確定して保存される
+    svc2 = Service(cfg, repo=repo, pcap=wan_pcap, install_signals=False)
+    assert svc2.run() == 0
+    assert {(r.host, r.kind, r.value): r for r in repo.query_seen(10_000)} == first  # 同じ通信で、記録(first_ns も)は動かない
+    h = svc2.monitor.detect.history
+    assert len(h.seen) == len(first) and h.seen.pending() == 0  # 読み込んだ記録は、保存済みとして扱われる(書き直しの行が出ない)
+
+
+def test_store_history_false_saves_nothing_and_does_not_break(wan_pcap) -> None:
+    repo = MemoryRepository()
+    cfg = AppConfig(logging=QUIET, storage=StorageSection(backend="memory", flush_interval_s=0.05, store_history=False))
+    assert Service(cfg, repo=repo, pcap=wan_pcap, install_signals=False).run() == 0
+    assert repo.counts().seen == 0 and repo.counts().host_hours == 0
+
+
+def test_a_database_that_cannot_be_read_for_history_starts_from_empty(wan_pcap, monkeypatch) -> None:
+    repo = MemoryRepository()
+    cfg = AppConfig(logging=QUIET, storage=StorageSection(backend="memory", flush_interval_s=0.05))
+    monkeypatch.setattr(repo, "query_seen", lambda limit: (_ for _ in ()).throw(StorageError("boom", retryable=True)))
+    svc = Service(cfg, repo=repo, pcap=wan_pcap, install_signals=False)
+    assert svc.run() == 0 and repo.counts().seen > 0  # 読めなくても、取り込みと保存は続く

@@ -29,6 +29,7 @@ from netsentinel.config import (
     read_secret_dsn,
     setup_logging,
 )
+from netsentinel.config.profiles import PROFILES, profile_toml
 from netsentinel.core.errors import AgentError, ConfigError, IpcError, NetSentinelError, StorageError
 from netsentinel.core.interfaces import Repository
 from netsentinel.core.models import FlowQuery, FlowRecord
@@ -125,11 +126,12 @@ def config_main(argv: Sequence[str] | None = None, *, env: dict[str, str] | None
     for name, help_ in (("check", "設定ファイルを検査する(構文・未知のキー・型・範囲・権限)"), ("show", "有効な設定(既定値を含む)を JSON で表示する")):
         sp = sub.add_parser(name, help=help_)
         _add_config_arg(sp)
-    sub.add_parser("example", help="注釈つきの設定ファイルの例を出力する")
+    ex = sub.add_parser("example", help="注釈つきの設定ファイルの例を出力する")
+    ex.add_argument("--profile", choices=PROFILES, default="default", help="small = 小型機向け(覚えておく量だけを小さくした設定。変えたい行だけの短い TOML)")
     args = p.parse_args(argv)
     env = dict(os.environ) if env is None else env
     if args.cmd == "example":
-        out.write(example_toml())
+        out.write(example_toml() if args.profile == "default" else profile_toml(args.profile))
         return 0
     try:
         cfg = _load(args, env)
@@ -244,7 +246,7 @@ def db_main(argv: Sequence[str] | None = None, *, env: dict[str, str] | None = N
     sp = add("alerts", "検知のアラート(新しい順)")
     sp.add_argument("--since", default="24h")
     sp.add_argument("--limit", type=int, default=50)
-    sp.add_argument("--detector", default=None, help="port_scan / syn_flood / dns / beacon / bad_ip")
+    sp.add_argument("--detector", default=None, help="port_scan / syn_flood / dns / beacon / bad_ip / fanout / conn_fail / volume / long_conn / odd_packets")
     sp.add_argument("--min-severity", type=int, default=0, choices=(0, 1, 2, 3), help="1 LOW / 2 MEDIUM / 3 HIGH")
     sp.add_argument("--addr", default=None, help="送信元・宛先どちらかの IP アドレス")
     sp.add_argument("--json", action="store_true")
@@ -274,7 +276,7 @@ def _db_command(args: argparse.Namespace, cfg: AppConfig, repo: Repository, out,
         print(f"スキーマ: version {before} → {repo.schema_version()}" + (f"(適用: {applied})" if applied else "(変更なし)"), file=out)
     elif cmd == "status":
         c = repo.counts()
-        print(f"スキーマ version: {c.schema_version}\nrun: {c.runs} / フロー: {c.flows} / 通信量(分): {c.traffic_minutes} / イベント: {c.events} / アラート: {c.alerts}", file=out)
+        print(f"スキーマ version: {c.schema_version}\nrun: {c.runs} / フロー: {c.flows} / 通信量(分): {c.traffic_minutes} / イベント: {c.events} / アラート: {c.alerts} / 「初めて」: {c.seen} / 1 時間の要約: {c.host_hours}", file=out)
         for r in repo.runs(5) if c.schema_version else []:
             end = fmt_time(r.ended_ns) if r.ended_ns is not None else "実行中(または異常終了)"
             print(f"  run {r.run_id}: {fmt_time(r.started_ns)} → {end} {r.end_reason} {safe_text(r.iface)}", file=out)
@@ -288,9 +290,9 @@ def _db_command(args: argparse.Namespace, cfg: AppConfig, repo: Repository, out,
                                  r.traffic_days if args.traffic_days is None else args.traffic_days,
                                  r.events_days if args.events_days is None else args.events_days,
                                  r.alerts_days if args.alerts_days is None else args.alerts_days,
-                                 r.response_days)
+                                 r.response_days, r.history_days)
         res: PurgeResult = purge(repo, policy, now, batch=args.batch or cfg.storage.purge_batch)
-        print(f"削除: フロー {res.flows} / 通信量(分) {res.traffic} / イベント {res.events} / アラート {res.alerts} / 対応 {res.response} / run {res.runs}", file=out)
+        print(f"削除: フロー {res.flows} / 通信量(分) {res.traffic} / イベント {res.events} / アラート {res.alerts} / 対応 {res.response} / 履歴 {res.history} / run {res.runs}", file=out)
     elif cmd == "flows":
         q = FlowQuery(since_ns=parse_when(args.since, now) if args.since else None, until_ns=parse_when(args.until, now) if args.until else None,
                       addr=args.addr, port=args.port, proto=args.proto, run_id=args.run, limit=args.limit)

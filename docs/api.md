@@ -60,7 +60,13 @@ curl -H "Authorization: Bearer $(cat /etc/netsentinel/api.token)" http://127.0.0
 | `/api/v1/traffic` | 保存した通信量(1 分バケット。粗くもできる) | `since`(既定 1 時間前)`until`(既定 いま)`resolution`(60 / 300 / 900 / 3600 秒) |
 | `/api/v1/events` | 健全性イベント(いつ何が見えていなかったか) | `since`(既定 24 時間前)`limit`(1〜1000) |
 | `/api/v1/runs` | core の起動の履歴 | `limit`(1〜100) |
-| `/api/v1/alerts` | 検知のアラート(新しい順)。DB があれば履歴、無ければ起動してからのメモリ上のぶん(`source`)。検知も保存も無効なら 404 `detect_disabled` | `since`(既定 24 時間前)`limit`(1〜1000、既定 100)`detector`(`port_scan` / `syn_flood` / `dns` / `beacon` / `bad_ip`)`min_severity`(0〜3)`addr`(IP。送信元か宛先) |
+| `/api/v1/alerts` | 検知のアラート(新しい順)。DB があれば履歴、無ければ起動してからのメモリ上のぶん(`source`)。検知も保存も無効なら 404 `detect_disabled` | `since`(既定 24 時間前)`limit`(1〜1000、既定 100)`detector`(`port_scan` / `syn_flood` / `dns` / `beacon` / `bad_ip` / `fanout` / `conn_fail` / `volume` / `long_conn` / `odd_packets` / `baseline` / `ja4` / `dns_domain` / `dns_server` / `bad_name`)`min_severity`(0〜3)`addr`(IP。送信元か宛先)`kind`(種類。完全一致)`text`(message / subject に含まれる文字。64 文字まで。英字の大文字小文字は区別しない) |
+| `/api/v1/tls` | TLS クライアントの記録(Step 20。内部ホストごとの JA4・SNI・宛先・初めて/最後・回数。最後に見た順)と、`ja4s`(返した行を JA4 でまとめた、使ったホストの数・SNI の種類・接続数)。DB があれば `source: "db"`(反映は約 1 分遅れる)、無ければメモリ(`"memory"`)、検知も保存も無効なら 404 `detect_disabled`。JA4 は実装の目印で、悪性の判定ではない | `limit`(1〜2000、既定 200)`host`(IP)`ja4`(JA4 の形)`sni`(ASCII。小文字にして一致) |
+| `/api/v1/incidents` | 同じホストの検知を時間でまとめたもの(Step 22。新しい順)。`stages` は最初に現れた順の段階。誤検知の規則に当てはまる保存済みアラートは除く(`hidden_by_suppression`)。読み取りだけ | `since`(既定 24 時間前)`limit`(1〜200、既定 50)`addr`(ホスト)`min_severity`(0〜3)`alerts`(`1` で各 incident のアラートも) |
+| `/api/v1/hosts` | ホストを「調べる順」に並べたもの(Step 22)。`score` は確率ではなく順番の目安で、`breakdown`(検知器ごとの件数・上限前後の点数)が付く。`scoring` に半減期・上限 | `since` `limit`(1〜200、既定 50) |
+| `/api/v1/host` | 1 台の詳細(Step 22): 危険度の内訳・incident(アラートつき)・1 時間ごとの変化(`activity`: アラート数・外部への送信量・接続した相手の数)・新しく見えた相手(`new_seen`)・TLS | `addr`(必須)`since`(既定 24 時間前。最長 7 日) |
+| `/api/v1/new` | 新しく見えたホスト・接続先・ポート・名前など(「初めて」の記録。Step 22。初めて見えた時刻の新しい順)。保存が無効なら 404 `storage_disabled` | `since`(既定 24 時間前)`limit`(1〜500、既定 100)`host`(IP)`kind`(`host` `peer` `port` `name` `ja4` `tls` `dnssrv` `dns`) |
+| `/api/v1/suppressions` | 誤検知として記録された規則(Step 22。読み取りだけ。作る・終わらせるのは CLI の `netsentinel suppress`)。保存が無効なら 404 | `all`(`1` で終わったものも)`limit`(1〜1000) |
 | `/api/v1/storage` | 保存件数とスキーマのバージョン(30 秒キャッシュ) | なし |
 
 ### 対応(Step 14。読み取り専用)
@@ -106,7 +112,7 @@ DB に接続できないときは **503 `storage_unavailable`**(live は影響�
   "stats":{"totals":{...},"seconds":[...],"minutes":[...],"top_sources":[...],"top_destinations":[...],"dns":{...}},
   "health":{"level":"OK","issues":[],"recent_drops":0,"total_drops":0,...},
   "flows":{"active":412,"created":9120,"exported":8708,"evicted":0,"top":[{...フロー...}]},
-  "pipeline":{"frames_in":..., "frames_dropped":0, "queue_depth":0},
+  "pipeline":{"frames_in":..., "frames_dropped":0, "queue_depth":0, "queue_bytes":0, "queue_bytes_peak":0},
   "analysis":{"packets":...,"internal_errors":0},
   "service":{"mode":"live","agent":"agent に接続中","storage":{"backend":"sqlite","enabled":true,"down":false,"queued":0,"lost":0,"written_flows":8708,"run_id":7},"process":{"rss_bytes":58720256,"peak_rss_bytes":61865984,"cpu_seconds":412.3,"cpu_percent":8.4,"threads":14,"open_fds":41}}
 }}

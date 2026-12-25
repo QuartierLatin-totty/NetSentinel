@@ -3,7 +3,7 @@
 方針(専守防衛): **この機器を狙う通信 / この機器が出している通信**だけが対象。
   port_scan  この機器が狙われている(宛先が自分、または全体を探索する外部の送信元): 送信元からの受信(in)を遮断。
   bad_ip     悪性 IP の一覧にある相手との通信: outbound は相手への送信(out)、inbound は相手からの受信(in)、向き不明は両方。
-  beacon     この機器から外部への規則的な接続: 相手への送信(out)を遮断。
+  beacon     この機器から外部への規則的な接続(アドレスごとの tcp / udp だけ。名前ごとの tcp_sni は対象外): 相手への送信(out)を遮断。
   syn_flood / dns   **自動対応しない**。送信元を偽れる(偽った送信元を遮断すると、無関係な第三者や正規の相手を巻き込む)・自分が出している通信ではない。
 """
 
@@ -92,6 +92,8 @@ def decide(alert: Alert, cfg: ResponseConfig, local: frozenset[str]) -> Decision
         return Decision(skip=SKIP_BAD_ALERT)
 
     if alert.detector == "beacon":
+        if alert.kind == "tcp_sni":
+            return Decision(skip=SKIP_NO_RULE)  # 名前(SNI)ごとの検知(tcp_sni)は、相手のアドレスが 1 つに決まらない。遮断の提案には結び付けない
         if src is None or dst is None:
             return Decision(skip=SKIP_BAD_ALERT)
         if src not in local:

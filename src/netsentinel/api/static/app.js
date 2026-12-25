@@ -3,12 +3,14 @@ import { createAlerts } from "./alerts.js";
 import { ApiClient, LiveSocket, tokenStore } from "./client.js";
 import { createFlows } from "./flows.js";
 import { createHistory } from "./history.js";
+import { createHosts } from "./hosts.js";
 import { createLive } from "./live.js";
 import { createResponse } from "./response.js";
+import { createTls } from "./tls.js";
 import { clear, el } from "./util.js";
 
 const $ = (id) => document.getElementById(id);
-const TABS = ["live", "alerts", "response", "history", "flows"];
+const TABS = ["live", "alerts", "hosts", "tls", "response", "history", "flows"];
 const THEME_KEY = "netsentinel.theme";
 const CONN_TEXT = { connecting: "接続中…", live: "● ライブ", reconnecting: "再接続中…", unauthorized: "認証できません", closed: "切断" };
 
@@ -36,7 +38,7 @@ function showLogin(message = "") {
   stopLive();
   app.api = null;
   app.loaded.clear();
-  for (const id of ["view-live", "view-alerts", "view-response", "view-history", "view-flows"]) { clear($(id)); $(id).hidden = true; }
+  for (const id of ["view-live", "view-alerts", "view-hosts", "view-tls", "view-response", "view-history", "view-flows"]) { clear($(id)); $(id).hidden = true; }
   app.views = {};
   $("tabs").hidden = true; $("logout").hidden = true; $("conn").hidden = true;
   $("login").hidden = false;
@@ -70,6 +72,8 @@ function start(api, token) {
   app.views = {
     live: createLive($("view-live")),
     alerts: createAlerts($("view-alerts"), api),
+    hosts: createHosts($("view-hosts"), api),
+    tls: createTls($("view-tls"), api),
     response: createResponse($("view-response"), api),
     history: createHistory($("view-history"), api),
     flows: createFlows($("view-flows"), api),

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 from netsentinel.core.models.stats import Counters
 
@@ -60,7 +60,7 @@ class FlowQuery:
             raise ValueError("proto は 0〜255")
 
 
-PURGE_KINDS = ("flows", "traffic", "events", "alerts", "response", "runs")
+PURGE_KINDS = ("flows", "traffic", "events", "alerts", "response", "history", "runs")
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,3 +72,42 @@ class StorageCounts:
     schema_version: int = 0
     alerts: int = 0
     actions: int = 0  # 対応(Step 14)の件数
+    seen: int = 0  # 「初めて」の記録(Step 18)の件数
+    host_hours: int = 0  # ホストごとの 1 時間の要約(Step 18)の件数
+    tls: int = 0  # TLS クライアントの記録(Step 20。(ホスト, JA4, SNI, 宛先))の件数
+
+
+# 「初めて」の記録の種類(Step 18〜21)。ja4: そのホストが使った JA4 / tls: そのホストの TLS を初めて見た時刻(JA4 の学習の起点)
+# dnssrv: そのホストが問い合わせた外部の DNS サーバー / dns: そのホストの外部への DNS 問い合わせを初めて見た時刻(dnssrv の学習の起点)
+SEEN_KINDS = ("host", "peer", "port", "name", "ja4", "tls", "dnssrv", "dns")
+
+
+class SeenRow(NamedTuple):
+    """「このホストが、この相手・ポート・名前を初めて見た時刻」の記録(Step 18)。kind は "host" / "peer" / "port" / "name"。"""
+
+    host: str  # 内部ホストの IP アドレス(文字列)
+    kind: str
+    value: str  # peer: 相手の IP / port: "443/tcp" / name: ドメイン名 / host: ""
+    first_ns: int
+    last_ns: int
+
+
+class TlsRow(NamedTuple):
+    """(内部ホスト, JA4, SNI, 宛先)ごとの、初めて・最後に見た時刻と回数(Step 20)。接続ごとの行ではなく、この組み合わせごとに 1 行。"""
+
+    host: str  # 内部ホストの IP アドレス(文字列)
+    ja4: str
+    sni: str  # エスケープ済み・小文字(無ければ "")
+    dst: str  # 宛先の IP アドレス(文字列)
+    first_ns: int
+    last_ns: int
+    count: int  # ClientHello を見た回数(再起動をまたいで積み上がる。上限は 2^32 - 1)
+
+
+class HostHourRow(NamedTuple):
+    """内部ホストの 1 時間の要約(基準線の材料。Step 18)。hour_s は、その時間の開始(UNIX 秒、3600 の倍数)。"""
+
+    host: str
+    hour_s: int
+    ext_out: int  # 外部へ送ったバイト数(フローの c2s / s2c のうち、内部 → 外部の向き)
+    peers: int  # 内部から接続した、違う外部アドレスの数(上限を超えたら「以上」)

@@ -153,6 +153,9 @@ tbody tr:hover { background: var(--surface-2); }
 .pill.sev[data-sev="3"] { border-color: var(--crit); color: var(--crit-text); font-weight: 700; }
 td.wrap { white-space: normal; min-width: 22em; max-width: 52em; overflow-wrap: anywhere; }
 .small { font-size: 12px; }
+details.incident { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+details.incident > summary { cursor: pointer; }
+td .bars { margin-top: 2px; min-width: 6em; }
 .sep { color: var(--text-2); margin: 0 4px; }
 .empty-note { color: var(--text-2); padding: 12px 0; }
 

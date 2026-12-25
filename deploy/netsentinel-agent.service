@@ -41,6 +41,9 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_PACKET AF_UNIX AF_NETLINK
 RestrictNamespaces=yes
 LockPersonality=yes
+# メモリの安全網(Step 23): agent の実測は 30〜46 MB(リング 8 / 16 MiB)。docs/install.md の 4
+MemoryHigh=110M
+MemoryMax=150M
 MemoryDenyWriteExecute=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native

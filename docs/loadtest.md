@@ -14,7 +14,12 @@ netsentinel bench                                  # 全シナリオを 30 万�
 netsentinel bench -s syn_flood -n 2000000 --max-flows 50000
 netsentinel bench --json                           # 1 行 1 シナリオの JSON(記録・CI 用)
 netsentinel bench --no-detect                      # 検知(Step 13)を外す。既定は本番と同じ検知あり。差が検知のコスト(docs/performance.md 3.5)
+netsentinel bench -s saturate -n 4000000 --service # すべての上限を同時に埋めて、本物の Service(SQLite・API つき)で測る(Step 23)
+netsentinel bench --profile small --max-rss-mb 150 # 小型プロファイルで測り、RSS のピークが 150 MB を超えたら不合格
 ```
+
+Step 23 で足したオプション: `--service`(解析だけでなく、DB への保存・履歴・API を含む**本物の Service** に流す。常駐サービスの RSS に近い値になる。取り込み元だけを合成フレームに差し替えていて、
+ほかは `netsentinel run --pcap` と同じコード)、`--profile {default,small}`(設定のプロファイル。`docs/install.md`)、`--max-rss-mb`(流し始めからの増加ではなく、**プロセス全体の RSS のピーク**の上限。v1 の基準の確認用)。
 
 シナリオ(`src/netsentinel/loadtest/scenarios.py`。seed 固定で毎回同じ列):
 
@@ -25,12 +30,20 @@ netsentinel bench --no-detect                      # 検知(Step 13)を外す。
 | `syn_flood` | 送信元を偽装した SYN だけが際限なく来る | 応答なしフローの上限(`max_unanswered`)と追い出し |
 | `scan` | 1 つの送信元が多数のホスト・ポートへ SYN | 同上(ポートスキャン) |
 | `dns_dga` | ランダムな名前の DNS 問い合わせ | DNS 統計・上位集計の上限 |
-| `mixed` | 上のうち 4 つを 40:30:20:10 で混ぜる | 現実に近い混在 |
+| `tls` | 短い TLS 接続。ClientHello は 1 パケット 70% / 2 分割 20% / 3 分割(最後が先に届く)10% | TLS の抽出(Step 19)の費用と、分割の並べ直し |
+| `tls_flood` | 先頭だけで「続きがある」と宣言する偽の ClientHello が、送信元を偽装して来続ける | 並べ直しの上限(512 接続・4 MiB)が効いていること |
+| `mixed` | `steady` / `churn` / `dns_dga` / `syn_flood` を 40:30:20:10 で混ぜる(TLS は含まない) | 現実に近い混在 |
+| `saturate` | 確立済み 2.5 万本・偽装 SYN・5,000 台からの DNS・TLS・偽の ClientHello・短い接続・ポートスキャンを同時に(30:15:20:15:10:5:5) | **すべての上限を同時に埋めたときのメモリの最悪値**(200 万フレーム以上で上限に届く。400 万で頭打ちを確認) |
+
+**仮想時間で何日ぶんも流す**: 時刻はパケットごとに `1/pps` 秒ずつ進むので、`--pps 5` なら 350 万フレームで約 8 日ぶんになる
+(`netsentinel bench -s mixed -n 3500000 --pps 5`)。1 時間ごとの要約・基準線の窓・期限切れなど「時間で起きること」が何日ぶんも起きるので、
+実時間では回せない 7 日の連続運転の、メモリが増え続けないかの確認に使う(実時間の 7 日は、`soak` を利用者の環境で)。
 
 時刻は「仮想時間」です(1 フレームごとに `1/pps` 秒進む。既定 `--pps 2000`)。実時間とは関係なく、30 万フレームで 150 秒ぶんの時間が流れるので、期限切れ・統計の窓の動きも起きます。
 
 **合格の条件**(1 つでも外れると `NG` と理由を出し、終了コード 1):
 
+0. (Step 23)パイプラインの待ち行列は、バッチ数だけでなく**バイト数**でも上限がある(`[service] queue_mb`。bench は設定のプロファイルの値を使う)
 1. 流したフレーム数 = 解析したパケット数、`frames_in == frames_out + frames_dropped`(1 つも消えない)
 2. フロー数が `max_flows` 以下、応答なしフローが `max_unanswered` 以下(いつでも)
 3. 流し始めからの RSS 増加が `--max-rss-growth-mb`(既定 200)以内

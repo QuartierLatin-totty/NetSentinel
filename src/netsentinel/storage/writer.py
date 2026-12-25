@@ -11,7 +11,7 @@ DB が遅い(または落ちた)だけで、パケットの取りこぼしが始
     「直らない失敗」(1 行だけ不正など)なら、バッチを二分割して原因の行だけを捨て、残りは保存する。
   * 終了時は、期限(timeout)まで書き切ろうとし、書けなかった分は `lost_on_close` に数える。
 
-フロー・分の通信量・イベント・アラートは、別々のキュー(通信量・イベント・アラートは少なく、価値が高いので、フローの洪水に押し出されない)。
+フロー・分の通信量・イベント・アラート・履歴(「初めて」の記録・1 時間の要約。Step 18)は、別々のキュー(通信量・イベント・アラートは少なく、価値が高いので、フローの洪水に押し出されない)。
 """
 
 from __future__ import annotations
@@ -26,12 +26,13 @@ from typing import Any
 
 from netsentinel.core.errors import StorageError
 from netsentinel.core.interfaces import Repository
-from netsentinel.core.models import Alert, FlowRecord, HealthEvent, TrafficRow
+from netsentinel.core.models import Alert, FlowRecord, HealthEvent, HostHourRow, SeenRow, TlsRow, TrafficRow
 
 log = logging.getLogger(__name__)
 
-KINDS = ("flows", "traffic", "events", "alerts")
+KINDS = ("flows", "traffic", "events", "alerts", "seen", "hours", "tls")
 AUX_QUEUE_MAX = 10_000  # 通信量・イベントのキューの上限(どちらも低頻度)
+HISTORY_QUEUE_MAX = 50_000  # 「初めて」の記録のキュー(起動直後に、新しい相手が一度にたくさん出るので大きめ)
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,10 +42,12 @@ class WriterStats:
     written_traffic: int = 0
     written_events: int = 0
     written_alerts: int = 0
+    written_history: int = 0  # 「初めて」の記録と 1 時間の要約
     dropped_flows: int = 0  # キューが満杯で捨てた
     dropped_traffic: int = 0
     dropped_events: int = 0
     dropped_alerts: int = 0
+    dropped_history: int = 0
     rejected: int = 0  # DB が受け付けなかった(直らない失敗)ために捨てた行
     errors: int = 0  # 失敗した書き込みの回数
     down: bool = False  # 直近の書き込みが「待てば直る失敗」で、再試行を待っている
@@ -53,7 +56,7 @@ class WriterStats:
 
     @property
     def dropped(self) -> int:
-        return self.dropped_flows + self.dropped_traffic + self.dropped_events + self.dropped_alerts
+        return self.dropped_flows + self.dropped_traffic + self.dropped_events + self.dropped_alerts + self.dropped_history
 
     @property
     def lost(self) -> int:
@@ -92,7 +95,7 @@ class StorageWriter:
         self._overflow, self._block_timeout = overflow, block_timeout_s
         self._flush_s, self._batch, self._backoff0, self._backoff_max = flush_interval_s, batch_size, backoff_initial_s, backoff_max_s
         self._clock = clock
-        self._limits = {"flows": queue_max, "traffic": AUX_QUEUE_MAX, "events": AUX_QUEUE_MAX, "alerts": AUX_QUEUE_MAX}
+        self._limits = {"flows": queue_max, "traffic": AUX_QUEUE_MAX, "events": AUX_QUEUE_MAX, "alerts": AUX_QUEUE_MAX, "seen": HISTORY_QUEUE_MAX, "hours": AUX_QUEUE_MAX, "tls": HISTORY_QUEUE_MAX}
         self._q: dict[str, deque[Any]] = {k: deque() for k in KINDS}
         self._written = dict.fromkeys(KINDS, 0)
         self._dropped = dict.fromkeys(KINDS, 0)
@@ -122,6 +125,15 @@ class StorageWriter:
 
     def add_alert(self, alert: Alert) -> None:
         self._put("alerts", alert)
+
+    def add_seen(self, row: SeenRow) -> None:
+        self._put("seen", row)
+
+    def add_hour(self, row: HostHourRow) -> None:
+        self._put("hours", row)
+
+    def add_tls(self, row: TlsRow) -> None:
+        self._put("tls", row)
 
     def _put(self, kind: str, item: Any) -> None:
         with self._cond:
@@ -157,7 +169,8 @@ class StorageWriter:
             return WriterStats(
                 queued=sum(len(q) for q in self._q.values()), written_flows=self._written["flows"],
                 written_traffic=self._written["traffic"], written_events=self._written["events"], written_alerts=self._written["alerts"],
-                dropped_flows=self._dropped["flows"], dropped_traffic=self._dropped["traffic"], dropped_events=self._dropped["events"], dropped_alerts=self._dropped["alerts"],
+                written_history=self._written["seen"] + self._written["hours"] + self._written["tls"],
+                dropped_flows=self._dropped["flows"], dropped_traffic=self._dropped["traffic"], dropped_events=self._dropped["events"], dropped_alerts=self._dropped["alerts"], dropped_history=self._dropped["seen"] + self._dropped["hours"] + self._dropped["tls"],
                 rejected=self._rejected, errors=self._errors, down=self._down, last_error=self._last_error,
                 lost_on_close=self._lost_on_close)
 
@@ -244,6 +257,12 @@ class StorageWriter:
             self._repo.add_traffic(items)
         elif kind == "events":
             self._repo.insert_events(self._run_id, items)  # type: ignore[arg-type]
+        elif kind == "seen":
+            self._repo.upsert_seen(items)
+        elif kind == "hours":
+            self._repo.upsert_host_hours(items)
+        elif kind == "tls":
+            self._repo.upsert_tls(items)
         else:
             self._repo.insert_alerts(self._run_id, items)  # type: ignore[arg-type]
 

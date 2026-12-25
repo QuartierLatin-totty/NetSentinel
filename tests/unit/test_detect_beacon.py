@@ -188,3 +188,117 @@ def test_a_beacon_is_reported_once_until_the_pattern_breaks_and_returns() -> Non
         t += 60
         d.on_flow(flow(start=t, end=t + 1, server=C2, flow_id=1000 + i))
     assert len(sink.alerts) == 2
+
+
+# ---------------------------------------------------------------- Step 21: 送信サイズのそろい具合・名前(SNI)ごとの組
+def _sized(d, sizes, interval=60.0, server=C2, t0=1000.0):
+    for i, size in enumerate(sizes):
+        d.on_flow(flow("10.0.0.5", server, start=t0 + i * interval, end=t0 + i * interval + 0.5, flow_id=i + 1, sport=40000 + i, c2s_bytes=size))
+
+
+def test_uniform_send_sizes_raise_the_confidence_one_step_and_are_in_the_evidence() -> None:
+    from netsentinel.core.models import Confidence
+
+    jittery = random.Random(4)
+    d, sink = det(min_events=10)
+    _sized(d, [500] * 10)
+    d2, sink2 = det(min_events=10)
+    _sized(d2, [jittery.choice((80, 900, 5000, 200, 40000)) for _ in range(10)])
+    a, b = sink.alerts[0], sink2.alerts[0]
+    assert a.details["features"]["size_uniform"] is True and a.details["features"]["size_jitter"] == 0.0 and "送信サイズもほぼ一定" in a.message
+    assert b.details["features"]["size_uniform"] is False and "送信サイズ" not in b.message
+    assert int(a.confidence) == min(int(b.confidence) + 1, int(Confidence.HIGH)) and a.confidence > b.confidence
+
+
+def test_size_spread_edge_cases() -> None:
+    from netsentinel.detect.beacon import size_spread
+
+    assert size_spread([]) == size_spread([5, 5]) == float("inf") and size_spread([0, 0, 0]) == float("inf")
+    assert size_spread([100, 100, 100]) == 0.0 and 0 < size_spread([100, 110, 90, 400]) < 0.2
+
+
+def _hello(sni: str | None, sport: int, server: str, *, ech: bool = False):
+    from detect_builders import a
+    from tls_builders import client_hello
+
+    from netsentinel.analysis.tls import parse_client_hello
+    from netsentinel.core.models import TlsEvent
+
+    return TlsEvent(0, a("10.0.0.5"), a(server), sport, 443, hello=parse_client_hello(client_hello(sni=sni, ech=ech)))
+
+
+def _named(d, n: int, servers, sni: str | None = "api.c2.example", interval=60.0, ech=False, t0=1000.0):
+    for i in range(n):
+        srv = servers[i % len(servers)]
+        d.on_tls([_hello(sni, 40000 + i, srv, ech=ech)])
+        d.on_flow(flow("10.0.0.5", srv, start=t0 + i * interval, end=t0 + i * interval + 0.5, flow_id=i + 1, sport=40000 + i, c2s_bytes=300))
+
+
+def test_beacon_to_one_name_over_changing_addresses_is_found_by_name_only() -> None:
+    d, sink = det(min_events=10)
+    _named(d, 12, [f"198.51.100.{i}" for i in range(10, 30)])  # 毎回違うアドレス: アドレスの組では 1 回ずつしか見えない
+    assert sink.kinds() == ["tcp_sni"]
+    a = sink.alerts[0]
+    assert a.subject == "api.c2.example" and a.details["sni"] == "api.c2.example" and a.details["addresses"] >= 2 and a.severity == Severity.MEDIUM
+    assert "名前は同じ" in a.message and a.details["median_interval_s"] == 60.0 and a.details["features"]["size_uniform"] is True
+
+
+def test_a_stable_address_is_reported_by_the_address_pair_only_not_twice() -> None:
+    d, sink = det(min_events=10)
+    _named(d, 14, [C2])
+    assert sink.kinds() == ["tcp"]
+
+
+def test_name_pairs_ignore_ech_missing_sni_by_name_off_and_irregular_traffic() -> None:
+    servers = [f"198.51.100.{i}" for i in range(10, 30)]
+    for kw, sni, ech in ((dict(), "api.c2.example", True), (dict(), None, False), (dict(by_name=False), "api.c2.example", False)):
+        d, sink = det(min_events=10, **kw)
+        _named(d, 12, servers, sni=sni, ech=ech)
+        assert sink.alerts == [], (kw, sni, ech)
+    d, sink = det(min_events=10)
+    rnd = random.Random(2)
+    t = 1000.0
+    for i in range(30):
+        srv = servers[i % 20]
+        d.on_tls([_hello("www.example.com", 40000 + i, srv)])
+        d.on_flow(flow("10.0.0.5", srv, start=t, end=t + 0.5, flow_id=i + 1, sport=40000 + i))
+        t += rnd.uniform(15, 900)
+    assert sink.alerts == []
+
+
+def test_name_state_is_bounded_and_dropped_with_the_flow() -> None:
+    d, _ = det(max_pairs=5)
+    for i in range(300):
+        d.on_tls([_hello(f"n{i}.example", 40000 + i, "198.51.100.9")])
+    assert d.tracked() <= 300 and len(d._sni) <= 16384  # noqa: SLF001
+    d2, _ = det(max_pairs=5)
+    for i in range(100):
+        srv = f"198.51.{i // 250}.{i % 250 + 1}"
+        d2.on_tls([_hello(f"n{i}.example", 40000 + i, srv)])
+        d2.on_flow(flow("10.0.0.5", srv, start=1000 + i * 100, end=1000 + i * 100 + 1, flow_id=i + 1, sport=40000 + i))
+    assert len(d2._sni) == 0 and len(d2._name_pairs) <= 5 and len(d2._pairs) <= 5  # noqa: SLF001
+    d2.tick(10**18)
+    assert d2.tracked() == 0
+
+
+def test_beacon_alerts_never_become_response_proposals() -> None:
+    from dataclasses import replace
+
+    from netsentinel.response.config import ResponseConfig, RuleConfig
+    from netsentinel.response.decide import decide
+
+    d, sink = det(min_events=10)
+    _named(d, 12, [f"198.51.100.{i}" for i in range(10, 30)])
+    cfg = ResponseConfig(mode="auto", ttl_s=600, beacon=RuleConfig(True, 1, 0))
+    # 名前ごとの検知は、相手のアドレスが 1 つに決まらないので、遮断の提案にしない(アドレスごとの tcp の既存の動作は、そのまま)
+    assert decide(replace(sink.alerts[0], severity=Severity.HIGH), cfg, frozenset({"10.0.0.5"})).skip == "no_rule"
+    d2, sink2 = det(min_events=10)
+    _named(d2, 12, [C2])
+    assert sink2.kinds() == ["tcp"] and decide(sink2.alerts[0], cfg, frozenset({"10.0.0.5"})).proposals
+
+
+def test_config_for_the_new_keys() -> None:
+    for bad in (dict(max_size_jitter=0), dict(max_size_jitter=1.0)):
+        with pytest.raises(ValueError):
+            BeaconConfig(**bad)
+    assert BeaconConfig().by_name and BeaconConfig().max_size_jitter == 0.2 and BeaconDetector(BeaconConfig(by_name=False), Sink(), ctx()).wants_tls is False

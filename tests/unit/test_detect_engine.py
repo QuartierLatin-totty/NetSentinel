@@ -231,7 +231,7 @@ def test_concurrent_readers_see_consistent_recent_lists() -> None:
 
 def test_engine_with_the_default_config_builds_every_detector_except_an_empty_blocklist() -> None:
     eng = DetectionEngine(DetectConfig())
-    assert eng.stats().detectors == ("port_scan", "syn_flood", "dns", "beacon")  # bad_ip は files が空なので作らない
+    assert eng.stats().detectors == ("port_scan", "syn_flood", "dns", "beacon", "fanout", "conn_fail", "volume", "odd_packets", "baseline", "ja4", "dns_domain", "dns_server")  # bad_ip は files が空、long_conn は既定で無効
     off = DetectConfig(port_scan=DetectConfig().port_scan.__class__(enabled=False))
     assert "port_scan" not in DetectionEngine(off).stats().detectors
 

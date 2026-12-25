@@ -14,6 +14,7 @@ from fake_engine import make_frames
 from netsentinel.core.errors import IpcError, SourceExhausted
 from netsentinel.core.models import FrameBatch, FrameSourceStats
 from netsentinel.pipeline import Pipeline
+from netsentinel.pipeline.pipeline import FRAME_OVERHEAD_BYTES, batch_cost
 
 
 def make_batch(seq: int, count: int = 3) -> FrameBatch:
@@ -141,7 +142,7 @@ def test_run_can_only_be_called_once() -> None:
         p.run()
 
 
-@pytest.mark.parametrize("kwargs", [{"overflow": "maybe"}, {"queue_batches": 0}, {"max_sink_errors": 0}])
+@pytest.mark.parametrize("kwargs", [{"overflow": "maybe"}, {"queue_batches": 0}, {"max_sink_errors": 0}, {"queue_bytes": 0}, {"queue_bytes": -5}])
 def test_invalid_arguments(kwargs: dict) -> None:
     with pytest.raises(ValueError):
         Pipeline(ScriptedSource([]), [], **kwargs)
@@ -319,3 +320,89 @@ def test_exception_escaping_the_consumer_does_not_deadlock_or_leak_threads() -> 
     t.join(10)
     assert not t.is_alive() and isinstance(result[0], KeyboardInterrupt) and sink.closed == 1
     assert not any(th.name == "pipeline-reader" and th.is_alive() for th in threading.enumerate())
+
+
+# ============ キューのバイト数の上限(Step 23) ============
+
+
+def test_batch_cost_is_frame_bytes_plus_a_fixed_overhead_per_frame() -> None:
+    b = make_batch(1, 4)
+    assert batch_cost(b) == sum(f.cap_len for f in b.frames) + FRAME_OVERHEAD_BYTES * 4
+    assert batch_cost(make_batch(2, 0)) == 0
+
+
+def test_drop_mode_keeps_the_queue_under_the_byte_limit_and_counts_what_it_drops() -> None:
+    batches = [make_batch(i, 5) for i in range(1, 301)]
+    one = batch_cost(batches[0])
+    limit = one * 3  # バッチ数の上限(256)よりずっと手前で、バイト数の上限に届く
+    slow = Recorder(delay_s=0.003)
+    stats = Pipeline(ScriptedSource(batches), [slow], queue_bytes=limit, overflow="drop").run()
+    assert stats.frames_dropped > 0
+    assert stats.queue_bytes_peak <= limit  # 同じ大きさのバッチだけなので、超えない
+    assert stats.queue_bytes == 0  # 終わったら全部返している
+    check_conservation(stats)
+    assert stats.frames_in == 1500 and slow.frames == stats.frames_out
+
+
+def test_a_batch_bigger_than_the_whole_limit_is_accepted_when_the_queue_is_empty() -> None:
+    batches = [make_batch(1, 50)]
+    stats = Pipeline(ScriptedSource(batches), [Recorder()], queue_bytes=10, overflow="drop").run()
+    assert stats.frames_dropped == 0 and stats.frames_out == 50  # 空のキューには入る(読んだものを黙って全部捨てない)
+    assert stats.queue_bytes_peak == batch_cost(batches[0])
+
+
+def test_block_mode_loses_nothing_with_a_tiny_byte_limit() -> None:
+    batches = [make_batch(i, 5) for i in range(1, 121)]
+    slow = Recorder(delay_s=0.0005)
+    stats = Pipeline(ScriptedSource(batches), [slow], queue_bytes=batch_cost(batches[0]), overflow="block").run()
+    assert slow.batches == batches and stats.frames_dropped == 0 and stats.queue_bytes == 0
+    check_conservation(stats)
+    assert stats.queue_bytes_peak <= batch_cost(batches[0])
+
+
+def test_no_byte_limit_keeps_the_old_behaviour_but_still_measures() -> None:
+    batches = [make_batch(i, 5) for i in range(1, 51)]
+    stats = Pipeline(ScriptedSource(batches), [Recorder(delay_s=0.001)], overflow="block").run()
+    assert stats.frames_dropped == 0 and stats.queue_bytes_peak > 0 and stats.queue_bytes == 0
+
+
+def test_stop_unblocks_a_reader_that_waits_for_bytes_in_block_mode() -> None:
+    class Stuck(Recorder):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release = threading.Event()
+
+        def handle(self, batch: FrameBatch) -> None:
+            self.release.wait(10)
+
+    stuck = Stuck()
+    p = Pipeline(EndlessSource(), [stuck], queue_batches=100, queue_bytes=batch_cost(make_batch(1, 1)), overflow="block", poll_s=0.02)
+    t, _ = start_in_thread(p)
+    time.sleep(0.2)  # バイト数の上限で、reader が待つ(バッチ数の上限には届かない)
+    assert p.stats().queue_depth <= 2
+    p.stop()
+    stuck.release.set()
+    t.join(5)
+    assert not t.is_alive()
+
+
+def test_the_byte_count_is_returned_when_the_consumer_dies_and_the_queue_is_drained() -> None:
+    class Interrupt(Recorder):
+        def handle(self, batch: FrameBatch) -> None:
+            raise KeyboardInterrupt
+
+    p = Pipeline(EndlessSource(), [Interrupt()], queue_bytes=batch_cost(make_batch(1, 1)), overflow="block", poll_s=0.02)
+    t, result = start_in_thread(p)
+    t.join(10)
+    assert not t.is_alive() and isinstance(result[0], KeyboardInterrupt)
+    assert p.stats().queue_bytes == 0
+
+
+def test_byte_accounting_is_exact_for_random_batch_sizes() -> None:
+    rng = random.Random(7)
+    batches = [make_batch(i, rng.randint(0, 30)) for i in range(1, 200)]
+    limit = max(batch_cost(b) for b in batches) * 2
+    stats = Pipeline(ScriptedSource(batches), [Recorder(delay_s=0.0005)], queue_bytes=limit, overflow=rng.choice(["drop", "block"])).run()
+    check_conservation(stats)
+    assert stats.queue_bytes == 0
+    assert stats.queue_bytes_peak <= limit  # 入る条件は「いまの量 + このバッチ <= 上限」(空のときだけ例外。ここでは上限が最大のバッチの 2 倍)

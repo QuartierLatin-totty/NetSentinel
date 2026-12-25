@@ -63,6 +63,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+# メモリの安全網(Step 23): 上限は docs/install.md の 4(最悪でも約 220 MB)の 2 倍。何かの不具合で増え続けても、機器全体を巻き込まずに止め、Restart で戻す
+MemoryHigh=380M
+MemoryMax=450M
 MemoryDenyWriteExecute=yes
 RestrictRealtime=yes
 SystemCallArchitectures=native

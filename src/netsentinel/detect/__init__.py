@@ -6,14 +6,28 @@
 """
 
 from netsentinel.detect.config import (
+    AggregateConfig,
     BadIpConfig,
+    BadNameConfig,
+    BaselineConfig,
     BeaconConfig,
+    ConnFailConfig,
+    CorrelateConfig,
     DetectConfig,
     DnsAnomalyConfig,
+    DnsDomainConfig,
+    DnsServerConfig,
+    FanoutConfig,
+    HistoryConfig,
+    Ja4Config,
+    LongConnConfig,
+    OddPacketConfig,
     PortScanConfig,
     SynFloodConfig,
+    TlsConfig,
+    VolumeConfig,
 )
 from netsentinel.detect.engine import DetectionEngine, DetectStats
 
-__all__ = ["BadIpConfig", "BeaconConfig", "DetectConfig", "DetectStats", "DetectionEngine", "DnsAnomalyConfig", "PortScanConfig",
-           "SynFloodConfig"]
+__all__ = ["AggregateConfig", "BadIpConfig", "BadNameConfig", "BaselineConfig", "BeaconConfig", "ConnFailConfig", "CorrelateConfig", "DetectConfig", "DetectStats", "DetectionEngine",
+           "DnsAnomalyConfig", "DnsDomainConfig", "DnsServerConfig", "FanoutConfig", "Ja4Config", "LongConnConfig", "OddPacketConfig", "PortScanConfig", "SynFloodConfig", "TlsConfig", "VolumeConfig"]

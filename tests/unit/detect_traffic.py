@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import random
 
+import analysis_builders as ab
 import dns_builders as dnsb
 
 from netsentinel.core.models import Direction, LinkType, RawFrame
@@ -96,6 +97,37 @@ class Day:
     def listed_contact(self, t: float, client: bytes = ip4(LAN + 18)) -> None:
         self.tls_like(t, client, LISTED, 45555, 443)
 
+    # ---- 挙動による攻撃(Step 17)
+    def fanout(self, t: float, count: int = 380, client: bytes = ip4(LAN + 19)) -> None:
+        """感染したホストが、30 秒ほどのあいだに多数の外部へ接続する(応答のある、ふつうの TLS 風の接続)。"""
+        for i in range(count):
+            self.tls_like(t + i * 0.08, client, ip4(0xC6336500 + i % 250 + (i // 250) * 0x100), 30000 + i)
+
+    def ssh_bruteforce(self, t: float, count: int = 40, victim: bytes = ip4(LAN + 2)) -> None:
+        """外部から、SSH へ短い接続を繰り返す(パスワードの総当たり)。"""
+        for i in range(count):
+            self.tls_like(t + i * 3.0, ATTACKER, victim, 41000 + i, 22, up=120, down=140)
+
+    def upload(self, t: float, megabytes: int = 6, client: bytes = ip4(LAN + 20)) -> None:
+        """外部へ大量に送る(ジャンボ相当のフレーム 8000 バイトで、メガバイトを稼ぐ)。"""
+        self.add(t, tcp_frame(client, C2, 52000, 443, SYN))
+        self.add(t + 0.01, tcp_frame(C2, client, 443, 52000, SYN | ACK))
+        for i in range(megabytes * 128):
+            self.add(t + 0.02 + i * 0.1, tcp_frame(client, C2, 52000, 443, ACK, b"u" * 8000))
+
+    def null_scan(self, t: float, ports: int = 40) -> None:
+        """フラグの無い TCP パケット(NULL スキャン)。"""
+        victim = ip4(LAN + 4)
+        for i in range(ports):
+            self.add(t + i * 0.2, tcp_frame(ATTACKER, victim, 42000 + i, 1 + i, 0))
+
+    def udp_scan_replies(self, t: float, count: int = 60, victim: bytes = ip4(LAN + 21)) -> None:
+        """UDP スキャンを受けたホストが、閉じたポートごとに「到達できない」を返す。"""
+        for i in range(count):
+            self.add(t + i * 0.3, udp_frame(ATTACKER, victim, 43000, 2000 + i, b"x"))
+            inner = b"\x45" + b"\x00" * 27  # 元のパケットの先頭(中身は検知に使わない)
+            self.add(t + i * 0.3 + 0.001, ab.ethernet(ab.ipv4(1, ab.icmp(3, 3, payload=inner), "10.0.0.21", "203.0.113.9"), 0x0800))
+
     # ---- 取り出し
     def frames(self) -> list[RawFrame]:
         self.out.sort(key=lambda x: x[0])
@@ -103,9 +135,16 @@ class Day:
                 for t, d, dr in self.out]
 
 
-def full_day(*, attacks: bool, seed: int = 1) -> list[RawFrame]:
+def full_day(*, attacks: bool, seed: int = 1, behavior: bool = False) -> list[RawFrame]:
+    """behavior=True: Step 17 の挙動による攻撃(大量接続・総当たり・大量送信・NULL スキャン・UDP スキャン)も重ねる。"""
     day = Day(seed)
     day.normal()
+    if behavior:
+        day.fanout(900)
+        day.ssh_bruteforce(1000)
+        day.upload(1100)
+        day.null_scan(1200)
+        day.udp_scan_replies(1300)
     if attacks:
         day.beacon(100)
         day.port_scan(300)

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ipaddress
+from dataclasses import replace
 
 from flow_builders import ACK, FIN, NS, RST, SYN, pkt
 
 import dns_builders as dnsb
 from netsentinel.core.models import Alert, Direction, EndReason, FlowRecord, LinkType, PacketSummary, RawFrame, TcpState
-from netsentinel.detect import DetectConfig, DetectionEngine
+from netsentinel.detect import BaselineConfig, DetectConfig, DetectionEngine, HistoryConfig
 from netsentinel.detect.base import DetectContext
 from netsentinel.detect.netset import PRIVATE_NETWORKS, parse_set
 
@@ -82,16 +83,30 @@ def dns_nx_pkt(t: float, client: str, qname: str, resolver: str = "10.0.0.1", **
     return dns_pkt(t, resolver, client, msg, sport=53, dport=kw.pop("dport", 40000), **kw)
 
 
-def engine_with(det_factory, cfg: DetectConfig | None = None, **kw) -> tuple[DetectionEngine, Sink]:
-    """検知器 1 つだけを載せた DetectionEngine と、配信先の Sink。det_factory(emit, ctx) → Detector。"""
+def engine_with(det_factory, cfg: DetectConfig | None = None, *, history: bool = False, tls: bool = False, **kw) -> tuple[DetectionEngine, Sink]:
+    """検知器 1 つだけを載せた DetectionEngine と、配信先の Sink。det_factory(emit, ctx) → Detector。
+    history=True のときだけ、「初めて」の記録(Step 18)を持つ(検知器 1 つの試験に、履歴の影響が混ざらないように、既定では持たない)。"""
     sink = Sink()
     holder: list = []
-    eng = DetectionEngine(cfg or DetectConfig(), on_alert=[sink], detectors=[], **kw)
+    cfg = cfg or DetectConfig()
+    if not history:
+        cfg = replace(cfg, history=HistoryConfig(enabled=False), baseline=BaselineConfig(enabled=False))
+    eng = DetectionEngine(cfg, on_alert=[sink], detectors=[], with_history=history, with_tls=tls, **kw)
     det = det_factory(eng._emit, eng.ctx)  # noqa: SLF001
     eng._dets.append(det)  # noqa: SLF001
     eng._cooldown[det.name] = det.cooldown_s  # noqa: SLF001
     eng._key_dst[det.name] = det.key_by_dst  # noqa: SLF001
     eng._pkt = [d for d in eng._dets if d.wants_packets]  # noqa: SLF001
     eng._flow = [d for d in eng._dets if d.wants_flows]  # noqa: SLF001
+    eng._evt = [d for d in eng._dets if d.wants_events]  # noqa: SLF001
+    eng._feat = [d for d in eng._dets if d.wants_features]  # noqa: SLF001
+    eng._hist = [d for d in eng._dets if d.wants_history]  # noqa: SLF001
+    eng._tls = [d for d in eng._dets if getattr(d, "wants_tls", False)]  # noqa: SLF001
     holder.append(det)
     return eng, sink
+
+
+def cut(pair: tuple[RawFrame, PacketSummary], snaplen: int) -> tuple[RawFrame, PacketSummary]:
+    """キャプチャの切り詰め(snaplen)を再現する: フレームの先頭 snaplen バイトだけを残す(wire_len と要約は元のまま)。"""
+    frame, s = pair
+    return replace(frame, data=frame.data[:snaplen], cap_len=min(frame.cap_len, snaplen)), s

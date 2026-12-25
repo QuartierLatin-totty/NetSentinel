@@ -73,6 +73,8 @@ DNS は「攻撃者が内容を決められる」データなので、次を守�
 | 大文字小文字 | **保持**(0x20 ビットによるランダム大文字化を観測できる) | 保持 |
 
 対応: A / AAAA / NS / CNAME / PTR / MX / TXT / SOA / SRV、EDNS0 OPT(UDP サイズ、拡張 rcode、DO)。それ以外の型は生の RDATA を保持。
+TLS の ClientHello は `parse_client_hello` / `TlsEventSource` で読む(`docs/tls.md`。`pcaptool tls`)。
+
 **TCP 上の DNS は未対応**(TCP の再構築が必要。`pcaptool dns` は件数だけ報告する)。
 **UI に出すときは、この文字列も HTML エスケープすること**(Step 11)。
 

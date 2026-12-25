@@ -173,8 +173,8 @@ def test_server_down_at_login_gives_a_clear_message_and_localhost_is_allowed(pag
 def test_live_view_shows_real_numbers(page, world) -> None:
     login(page, world)
     tiles = page.locator("#view-live .tile .value").all_inner_texts()
-    assert len(tiles) == 8 and "–" not in tiles  # 8 枚目は「対応」(Step 14)。無効のときは「無効」と出る
-    assert tiles[6] == "無効"
+    assert len(tiles) == 9 and "–" not in tiles  # 6 枚目は「TLS」(Step 19)、8 枚目は「対応」(Step 14)。無効のときは「無効」と出る
+    assert tiles[7] == "無効"
     assert world.base["stats"]["totals"]["packets"] == int(page.locator("#view-live .tile .value").nth(1).inner_text().replace(",", ""))
     assert page.locator("#view-live .chart svg path.line").count() >= 2  # 入・出
     assert page.locator("#view-live .legend li").count() == 3
@@ -429,12 +429,15 @@ def hostile_alert(i: int, ts_ns: int, text: str, sev: int = 2) -> dict:
 
 
 def test_alerts_view_shows_stored_alerts_and_hostile_text_stays_inert(page, world) -> None:
-    from netsentinel.core.models import Alert, Severity
+    from netsentinel.core.models import Alert, Confidence, Severity, evidence
 
     now_ns = time.time_ns()
     repo = world.ctx.repo
     run = repo.runs()[0].run_id
-    repo.insert_alerts(run, [Alert(now_ns - i * 10**9, "dns", "odd_names", Severity.MEDIUM if i % 2 else Severity.HIGH, "10.0.0.5", "10.0.0.1", t, {"names": [t], "n": i})
+    # 標準の根拠(対象・単位・観測値)にも敵対的な文字列を入れる: 画面では、どれも文字として出るだけ
+    repo.insert_alerts(run, [Alert(now_ns - i * 10**9, "dns", "odd_names", Severity.MEDIUM if i % 2 else Severity.HIGH, "10.0.0.5", "10.0.0.1", t,
+                                   {"names": [t], "n": i, **evidence(observed=t, threshold=3, unit=t, window_s=10, sample=[t])},
+                                   confidence=Confidence.HIGH, subject=t)
                              for i, t in enumerate(EVIL_ALERT_TEXT)])
     login(page, world)
     page.get_by_role("link", name="アラート").click()
@@ -450,6 +453,8 @@ def test_alerts_view_shows_stored_alerts_and_hostile_text_stays_inert(page, worl
     assert "<img" not in html.replace("&lt;img", "") and "<svg" not in html.replace("&lt;svg", "")
     assert page.locator("#view-alerts [onerror], #view-alerts [onload], #view-alerts img, #view-alerts script").count() == 0
     assert page.locator("#view-alerts .pill.sev").count() >= 5 and {"3", "2"} <= set(page.eval_on_selector_all("#view-alerts .pill.sev", "els => els.map(e => e.dataset.sev)"))
+    assert page.locator("#view-alerts [data-role=evidence]").count() >= 5
+    assert "確信度 高" in page.inner_text("#view-alerts [data-role=evidence]")
     page.get_by_role("button", name="高のみ").click()
     until(page, "document.querySelectorAll('#view-alerts tbody tr').length > 0 && [...document.querySelectorAll('#view-alerts .pill.sev')].every(e => e.dataset.sev === '3')")
     page.get_by_role("button", name="1 時間").click()
@@ -487,6 +492,48 @@ def test_alerts_view_without_detection_or_storage_says_why(page, world) -> None:
         assert page.locator("#view-alerts table").count() == 0 and page.is_visible("#conn[data-state=live]")
     finally:
         world.ctx.repo = saved
+
+
+def test_tls_view_lists_clients_filters_by_ja4_and_hostile_sni_stays_inert(page, world) -> None:
+    from netsentinel.core.models import TlsRow
+
+    now_ns = time.time_ns()
+    repo = world.ctx.repo
+    j1, j2 = "t13d1516h2_8daaf6152771_e5627efa2ab1", "t12d0910h1_aaaaaaaaaaaa_bbbbbbbbbbbb"
+    evil = "<img src=x onerror=window.__pwned=1>\x1b[2J\u202e"
+    repo.upsert_tls([TlsRow("10.0.0.5", j1, "a.example", "93.184.216.34", now_ns - 9 * 10**9, now_ns - 10**9, 40),
+                     TlsRow("10.0.0.6", j1, evil, "203.0.113.9", now_ns - 8 * 10**9, now_ns - 2 * 10**9, 1),
+                     TlsRow("10.0.0.5", j2, "old.example", "198.51.100.7", now_ns - 7 * 10**9, now_ns - 3 * 10**9, 2)])
+    login(page, world)
+    page.get_by_role("link", name="TLS").click()
+    page.wait_for_selector("#view-tls table[data-role=tls]")
+    until(page, "document.querySelector('#view-tls [data-role=status]').textContent.includes('件')")
+    assert page.get_attribute("a[data-tab=tls]", "aria-current") == "page"
+    assert len(rows_of(page, "#view-tls table[data-role=tls]")) == 3 and len(rows_of(page, "#view-tls table[data-role=ja4s]")) == 2
+    body = page.inner_text("#view-tls")
+    assert "悪性かどうかの判定ではありません" in body and "a.example" in body and "\\u{202e}" in body and "\\u{1b}" in body
+    assert page.locator("#view-tls img, #view-tls script, #view-tls [onerror]").count() == 0
+    page.locator("#view-tls table[data-role=ja4s] button", has_text=j2).click()  # この JA4 だけ
+    until(page, "document.querySelectorAll('#view-tls table[data-role=tls] tbody tr').length === 1")
+    assert "old.example" in page.inner_text("#view-tls table[data-role=tls]") and page.is_visible("#view-tls button:text('絞り込みを解除')")
+    page.get_by_role("button", name="絞り込みを解除").click()
+    until(page, "document.querySelectorAll('#view-tls table[data-role=tls] tbody tr').length === 3")
+    clean(page)
+
+
+def test_tls_view_without_detection_or_storage_says_why(page, world) -> None:
+    saved = world.ctx.repo
+    world.ctx.repo = None
+    saved_detect = world.ctx.detect_enabled
+    world.ctx.detect_enabled = False
+    try:
+        login(page, world)
+        page.get_by_role("link", name="TLS").click()
+        until(page, "document.querySelector('#view-tls').textContent.includes('検知が無効です')")
+        assert page.locator("#view-tls table").count() == 0 and page.is_visible("#conn[data-state=live]")
+    finally:
+        world.ctx.repo = saved
+        world.ctx.detect_enabled = saved_detect
 
 
 def test_response_view_shows_actions_read_only_and_hostile_text_stays_inert(page, world) -> None:
@@ -651,6 +698,95 @@ def test_no_matching_flows_message(page, world) -> None:
     assert page.is_disabled("#view-flows button:text('古い方 →')")
 
 
+def _seed_hosts(world):
+    """ホスト画面用のデータ(敵対的な文字列つき)を、保存先に入れる。"""
+    from netsentinel.core.models import Alert, HostHourRow, SeenRow, Severity, Suppression
+
+    if getattr(world, "hosts_seeded", False):  # 1 回だけ(同じアラートを二重に入れない)
+        return
+    world.hosts_seeded = True
+    now_ns = time.time_ns()
+    repo = world.ctx.repo
+    run = repo.start_run(now_ns, "e2e", {})
+    evil = "<img src=x onerror=window.__pwned=1>\x1b[2J\u202e"
+    repo.insert_alerts(run, [
+        Alert(now_ns - 60 * 10**9, "port_scan", "vertical", Severity.MEDIUM, "10.77.0.5", "198.51.100.7", "scan " + evil, {"k": evil}),
+        Alert(now_ns - 30 * 10**9, "bad_name", "bad_sni", Severity.HIGH, "10.77.0.5", "203.0.113.1", "bad sni", {}, subject=evil),
+        Alert(now_ns - 20 * 10**9, "beacon", "tcp", Severity.MEDIUM, "10.77.0.5", "203.0.113.2", "beacon e2e", {}),
+        Alert(now_ns - 10 * 10**9, "fanout", "wide", Severity.LOW, "10.77.0.6", "198.51.100.9", "quiet host", {}),
+    ])
+    repo.upsert_seen([SeenRow("10.77.0.5", "peer", evil, now_ns - 50 * 10**9, now_ns - 5 * 10**9), SeenRow("10.77.0.5", "name", "new.example", now_ns - 40 * 10**9, now_ns)])
+    repo.upsert_host_hours([HostHourRow("10.77.0.5", now_ns // 10**9 // 3600 * 3600, 123456, 4)])
+    repo.add_suppression(Suppression(0, now_ns - 10**9, now_ns + 3600 * 10**9, "beacon", src="10.77.0.9", reason="理由 " + evil, actor="cli:\x1bx"))
+
+
+def test_hosts_view_ranks_hosts_explains_the_score_and_hostile_strings_stay_inert(page, world) -> None:
+    _seed_hosts(world)
+    login(page, world)
+    page.get_by_role("link", name="ホスト").click()
+    page.wait_for_selector("#view-hosts table[data-role=hosts]")
+    until(page, "document.querySelector('#view-hosts [data-role=status]').textContent.includes('ホスト')")
+    assert page.get_attribute("a[data-tab=hosts]", "aria-current") == "page"
+    rows = rows_of(page, "#view-hosts table[data-role=hosts]")
+    mine = [r for r in rows if "10.77.0." in r]
+    assert mine[0].split("|")[1] == "10.77.0.5" and mine[1].split("|")[1] == "10.77.0.6"  # 点数の高い順
+    assert "悪性ドメイン・SNI" in mine[0] and "ポートスキャン" in mine[0] and "確率ではなく" in page.inner_text("#view-hosts")
+    assert page.locator("#view-hosts img, #view-hosts script, #view-hosts [onerror]").count() == 0
+    page.locator("#view-hosts table[data-role=hosts] button", has_text="10.77.0.5").first.click()
+    page.wait_for_selector("#view-hosts [data-role=detail] [data-role=incident]")
+    detail = page.inner_text("#view-hosts [data-role=detail]")
+    assert "ホスト 10.77.0.5" in detail and "探索 → 外部との接触 → 定期的・隠れた通信" in detail and "点数の内訳" in detail
+    assert "\\u{202e}" in detail and "\\u{1b}" in detail  # 制御文字は、見える形で出る
+    assert len(rows_of(page, "#view-hosts table[data-role=breakdown-table]")) == 3
+    assert any("123" in r or "KiB" in r for r in rows_of(page, "#view-hosts table[data-role=activity]"))
+    assert page.locator("#view-hosts [data-role=detail] img, #view-hosts [data-role=detail] [onerror]").count() == 0
+    page.get_by_role("button", name="閉じる").click()
+    assert not page.is_visible("#view-hosts [data-role=detail]")
+    # 新しく見えたもの・規則(表示だけ)
+    until(page, "document.querySelectorAll('#view-hosts table[data-role=new] tbody tr').length >= 2")
+    page.select_option("#view-hosts select", "name")
+    until(page, "[...document.querySelectorAll('#view-hosts table[data-role=new] tbody tr')].every(r => r.children[2].textContent === '名前')")
+    until(page, "document.querySelector('#view-hosts table[data-role=rules]') !== null")
+    assert "有効" in page.inner_text("#view-hosts table[data-role=rules]") and "\\u{202e}" in page.inner_text("#view-hosts table[data-role=rules]")
+    assert page.locator("#view-hosts button", has_text="終了").count() == 0 and page.locator("#view-hosts form").count() == 0  # 記録・終了の操作は、画面には無い
+    clean(page)
+
+
+def test_alert_search_form_filters_and_hostile_input_is_only_a_value(page, world) -> None:
+    _seed_hosts(world)
+    login(page, world)
+    page.get_by_role("link", name="アラート").click()
+    until(page, "document.querySelector('#view-alerts [role=status]').textContent.includes('件')")
+    page.fill("#view-alerts form[data-role=search] input[placeholder^=内容]", "beacon e2e")
+    page.get_by_role("button", name="検索").click()
+    until(page, "document.querySelectorAll('#view-alerts tbody tr').length === 1")
+    assert "beacon e2e" in page.inner_text("#view-alerts table")
+    page.fill("#view-alerts form[data-role=search] input[placeholder^=内容]", "")
+    page.fill("#view-alerts form[data-role=search] input[placeholder^=例\\:\\ bad]", "bad_sni")
+    page.get_by_role("button", name="検索").click()
+    until(page, "document.querySelectorAll('#view-alerts tbody tr').length === 1 && document.querySelector('#view-alerts tbody').textContent.includes('bad sni')")
+    page.get_by_role("button", name="条件を消す").click()
+    until(page, "document.querySelectorAll('#view-alerts tbody tr').length >= 4")
+    # 敵対的な検索語: 値として渡るだけ(エラーにも、実行にもならない)
+    page.fill("#view-alerts form[data-role=search] input[placeholder^=内容]", "' OR 1=1 --<script>window.__pwned=1</script>")
+    page.get_by_role("button", name="検索").click()
+    until(page, "document.querySelector('#view-alerts [role=status]').textContent.includes('0 件')")
+    assert page.locator("#view-alerts tbody tr").count() == 0 or "条件に合う" in page.inner_text("#view-alerts")
+    clean(page)
+
+
+def test_hosts_view_without_detection_or_storage_says_why(page, world) -> None:
+    saved, saved_detect = world.ctx.repo, world.ctx.detect_enabled
+    world.ctx.repo, world.ctx.detect_enabled = None, False
+    try:
+        login(page, world)
+        page.get_by_role("link", name="ホスト").click()
+        until(page, "document.querySelector('#view-hosts').textContent.includes('検知が無効です')")
+        assert page.locator("#view-hosts table[data-role=hosts]").count() == 0 and page.is_visible("#conn[data-state=live]")
+    finally:
+        world.ctx.repo, world.ctx.detect_enabled = saved, saved_detect
+
+
 # ---------------------------------------------------------------- 見た目の土台
 @pytest.mark.parametrize("size", [(1280, 900), (768, 900), (390, 844), (320, 640)])
 @pytest.mark.parametrize("scheme", ["light", "dark"])
@@ -660,7 +796,7 @@ def test_no_horizontal_page_scroll_at_any_width_and_scheme(browser, world, size,
     p.set_default_timeout(TIMEOUT)
     try:
         login(p, world)
-        for tab, sel in (("概要", "#view-live"), ("履歴", "#view-history"), ("フロー検索", "#view-flows")):
+        for tab, sel in (("概要", "#view-live"), ("ホスト", "#view-hosts"), ("TLS", "#view-tls"), ("履歴", "#view-history"), ("フロー検索", "#view-flows")):
             p.get_by_role("link", name=tab).click()
             if tab == "フロー検索":
                 p.get_by_role("button", name="検索").click()

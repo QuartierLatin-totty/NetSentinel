@@ -24,7 +24,7 @@ _FILES: dict[str, tuple[str, str]] = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/static/style.css": ("style.css", "text/css; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
-    **{f"/static/{n}.js": (f"{n}.js", "text/javascript; charset=utf-8") for n in ("app", "util", "client", "charts", "live", "alerts", "response", "history", "flows")},
+    **{f"/static/{n}.js": (f"{n}.js", "text/javascript; charset=utf-8") for n in ("app", "util", "client", "charts", "live", "alerts", "hosts", "tls", "response", "history", "flows")},
 }
 
 SECURITY_HEADERS = (

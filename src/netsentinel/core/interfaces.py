@@ -19,9 +19,13 @@ from netsentinel.core.models import (
     FrameBatch,
     FrameSourceStats,
     HealthEvent,
+    HostHourRow,
     PacketSummary,
     RawFrame,
     RunInfo,
+    SeenRow,
+    Suppression,
+    TlsRow,
     StorageCounts,
     TrafficPoint,
     TrafficRow,
@@ -167,8 +171,53 @@ class Repository(Protocol):
     def query_events(self, since_ns: int = 0, limit: int = 100) -> list[HealthEvent]: ...
 
     def query_alerts(self, since_ns: int = 0, limit: int = 100, *, detector: str | None = None, min_severity: int = 0,
-                     addr: str | None = None) -> list[Alert]:
-        """新しい順。addr は、src または dst の IP アドレス(文字列)。"""
+                     addr: str | None = None, kind: str | None = None, text: str | None = None) -> list[Alert]:
+        """新しい順。addr は、src または dst の IP アドレス(文字列)。kind は完全一致。text は、message / subject に含まれる文字列
+        (大文字小文字は区別しない。% や _ も、ただの文字として探す)。"""
+        ...
+
+    # ---- 誤検知の抑止(Step 22): 人が CLI で記録した、期限つきの規則 ----
+    def add_suppression(self, rec: Suppression) -> int:
+        """規則を 1 件入れる(rec.id は無視して採番)。有効な規則が MAX_SUPPRESSIONS 件を超えるときは ValueError。採番した id を返す。"""
+        ...
+
+    def query_suppressions(self, now_ns: int, *, active_only: bool = True, limit: int = 1000) -> list[Suppression]:
+        """新しい順(id の降順)。active_only なら、期限内のものだけ。"""
+        ...
+
+    def end_suppression(self, suppression_id: int, now_ns: int) -> bool:
+        """有効な規則を、いま終わらせる(期限を now_ns にする。記録は残す)。終わらせたら True、無い・すでに終わっていれば False。"""
+        ...
+
+    # ---- 履歴(Step 18): 「初めて」の記録と、ホストごとの 1 時間の要約 ----
+    def upsert_seen(self, rows: Sequence[SeenRow]) -> int:
+        """記録を入れる。すでにあれば first_ns は古い方、last_ns は新しい方を残す(再起動をまたいでも「初めて」が後ろに動かない)。"""
+        ...
+
+    def query_seen(self, limit: int) -> list[SeenRow]:
+        """last_ns が新しい順に、最大 limit 件(起動時に、メモリの上限までを読み込む)。"""
+        ...
+
+    def query_new_seen(self, since_first_ns: int, limit: int, *, host: str | None = None, kind: str | None = None) -> list[SeenRow]:
+        """first_ns >= since_first_ns(= その時刻以降に「初めて」見えたもの)を、初めて見えた時刻の新しい順に、最大 limit 件。
+        host(内部ホストの IP)・kind(SEEN_KINDS のどれか)で絞れる。画面の「新しいホスト・接続先」用(読み取りだけ)。"""
+        ...
+
+    def upsert_host_hours(self, rows: Sequence[HostHourRow]) -> int:
+        """1 時間の要約を入れる。すでにあれば、大きい方の値を残す(再起動で、その時間の途中から数え直しても値が減らない)。"""
+        ...
+
+    def query_host_hours(self, since_hour_s: int) -> list[HostHourRow]:
+        """hour_s >= since_hour_s の全部(hour_s の昇順)。"""
+        ...
+
+    # ---- TLS クライアント(Step 20): (ホスト, JA4, SNI, 宛先)ごとの初回・最終・回数 ----
+    def upsert_tls(self, rows: Sequence[TlsRow]) -> int:
+        """記録を入れる。すでにあれば first_ns は古い方、last_ns は新しい方、count は大きい方を残す(メモリの値は、読み込んだ値から積み上がっているので、足さない)。"""
+        ...
+
+    def query_tls(self, limit: int, *, host: str | None = None, ja4: str | None = None, sni: str | None = None) -> list[TlsRow]:
+        """last_ns が新しい順に、最大 limit 件。host / ja4 / sni(完全一致)で絞れる。起動時の読み込み(絞りなし)と、API の一覧の両方に使う。"""
         ...
 
     # ---- 対応(Step 14): 遮断の記録と監査 ----
@@ -197,8 +246,10 @@ class Repository(Protocol):
         ...
 
     def purge_batch(self, kind: str, cutoff_ns: int, limit: int) -> int:
-        """kind("flows" | "traffic" | "events" | "alerts" | "response" | "runs")の cutoff_ns より古いものを、最大 limit 件消す。消した数を返す。
-        "response" は、監査記録と、終わった対応(TERMINAL_STATUSES)。まだ終わっていない対応は、古くても消さない。"""
+        """kind("flows" | "traffic" | "events" | "alerts" | "response" | "history" | "runs")の cutoff_ns より古いものを、最大 limit 件消す。消した数を返す。
+        "response" は、監査記録と、終わった対応(TERMINAL_STATUSES)。まだ終わっていない対応は、古くても消さない。
+        "history" は、「初めて」の記録(last_ns で判断)と、ホストごとの 1 時間の要約(その時間の終わりで判断)。
+        "response" は、期限が cutoff_ns より前に切れた誤検知の抑止の規則も含む(監査記録と同じ保存期間)。"""
         ...
 
     def counts(self) -> StorageCounts: ...
