@@ -63,7 +63,7 @@ UDP/53 の問い合わせ数・応答数・NXDOMAIN・SERVFAIL、直近の窓で
 
 | code | レベル | 条件 |
 |---|---|---|
-| `capture_down` | CRITICAL | 取り込みが止まった(agent との通信が切れた) |
+| `capture_down` | CRITICAL | 取り込めていない(agent に未接続、または通信が切れた) |
 | `drops` | WARN / CRITICAL | 直近に取りこぼし(カーネル + agent + core キュー)。率 1% 以上で CRITICAL |
 | `lost_batches` | CRITICAL | agent からのバッチが届いていない(フレーム数は不明) |
 | `internal_errors` | CRITICAL | 解析器の内部エラー(不具合。本来 0) |

@@ -78,6 +78,8 @@ RAM の少ない機器向けには、覚える量の上限だけを小さくし�
 - 設定の誤り(`not_allowed` / `invalid_filter` / `permission_denied` / `bad_request` / `unknown_command`)は、待たずに終了。再起動後に agent の許可が変わっていた場合も同じ。
 - `give_up_after_s`(既定 0 = 諦めない)を超えたら IpcError。
 - 統計は再接続をまたいで**積み上がる**(agent は 0 から数え直す)。`reconnects` と `connected` を持ち、健全性に出る(`capture_down` CRITICAL / `agent_reconnected` WARN)。
+- agent が居なくても core は起動して待つ(systemd には READY を送る)。接続できるまでは「取り込みを開始しました」と言わず、状態は「agent の接続待ち」。
+  `systemctl status` の Status と、画面の「agent:」欄(`service.agent`)は、「agent の接続待ち」「agent に接続中」「agent との接続が切れています(再接続中)」「agent に再接続しました」のいずれか(Status は、接続前と接続直後は「agent の接続待ち: IF」「監視中: IF」)。
 - **切れていた間のパケットは、取りようがない**。これは「見えていなかった区間」として DB の健全性イベントに残る。
 
 ## 保存(`netsentinel.storage`)

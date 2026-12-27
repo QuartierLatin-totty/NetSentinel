@@ -101,7 +101,7 @@ def test_responder_unit_agrees_with_core_on_group_socket_and_limits() -> None:
     assert ResponseConfig().socket == str(DEFAULT_SOCKET) == "/run/" + r["RuntimeDirectory"][0] + "/responder.sock"
     text = (DEPLOY / "netsentinel-responder.service").read_text(encoding="utf-8")
     cmd = " ".join(text.split("ExecStart=", 1)[1].split("\n\n", 1)[0].replace("\\\n", " ").split()).split(" Restart=")[0]  # 行継続を畳む
-    assert "-m netsentinel.responder" in cmd and "--allow-uid" in cmd and "--protect" in cmd  # 上限と守る対象を、明示している
+    assert "-m netsentinel.responder" in cmd and "--allow-user" in cmd and "--protect" in cmd  # 接続相手と守る対象を、明示している
     assert "--fake-backend" not in cmd and "--remove-table-on-exit" not in cmd  # 本番のユニットに、検証用の指定を入れない
     assert "responder" not in core["ExecStart"][0]  # core は responder を起動しない(別ユニット)
     assert core["CapabilityBoundingSet"] == [""]  # core は、responder と連携しても特権を持たない
@@ -183,3 +183,27 @@ def test_install_guide_describes_the_same_permission_settings_as_the_files() -> 
     assert not re.search(r"--allow-uid\s+\d", doc)  # 固定の番号を書かせない
     small = doc.split("## 5.", 1)[1].split("## 6.", 1)[0]
     assert f'users = ["{agent_user}"]' in small  # 小型プロファイルの手順でも、この指定が抜けない
+
+
+# ---------------- responder が、core のユーザーを名前で許可していること(R1) ----------------
+
+
+def test_responder_unit_allows_the_user_that_runs_the_core_by_name() -> None:
+    from netsentinel.responder.app import build_parser as responder_parser
+
+    text = (DEPLOY / "netsentinel-responder.service").read_text(encoding="utf-8")
+    argv = shlex.split(text.split("ExecStart=", 1)[1].split("\nRestart=", 1)[0].replace("\\\n", " "))
+    args = responder_parser().parse_args(argv[argv.index("netsentinel.responder") + 1:])
+    assert args.allow_user == unit("netsentinel.service")["User"]
+    assert args.allow_uid == []
+    assert unit("netsentinel-responder.service")["RestartPreventExitStatus"] == ["2"]  # 無いユーザー名で再起動を繰り返さない
+
+
+def test_response_guide_does_not_ask_for_uid_numbers() -> None:
+    doc = (ROOT / "docs" / "response.md").read_text(encoding="utf-8")
+    core_user = unit("netsentinel.service")["User"][0]
+    assert f"--allow-user {core_user}" in doc
+    assert not re.search(r"--allow-uid\s+\d", doc)
+    created = [line.split("#")[0].split() for line in doc.splitlines() if line.startswith("sudo useradd")]
+    r = unit("netsentinel-responder.service")
+    assert any(w[-1] == r["User"][0] and w[w.index("-g") + 1] == r["Group"][0] for w in created)

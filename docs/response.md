@@ -31,7 +31,7 @@
 * core は **何の権限も持たない**(Step 9 のまま)。nftables を触れるのは responder だけ。
 * responder は core を**信用しない**。アドレスの検査・TTL の上限・同時数の上限・頻度の上限を、responder 自身が(core の設定とは別に)強制する。
   core が乗っ取られても、**responder の上限を超える遮断はできない**。
-* ソケット: `/run/netsentinel-responder/responder.sock`(0660)。接続時に `SO_PEERCRED` で uid を確認(`--allow-uid` の一覧だけ)。
+* ソケット: `/run/netsentinel-responder/responder.sock`(0660)。接続時に `SO_PEERCRED` で uid を確認(`--allow-user` / `--allow-uid` で指定した相手だけ)。
   同時接続は 4 本、1 メッセージは 64 KiB まで、JSON の未知のキーは拒否。
 * **期限(TTL)はカーネルが数える**: 遮断は nftables の set の `timeout` で入れる。core も responder も落ちても、期限が来れば遮断は自動で消える。
   テーブル自体は、responder が止まっても**残る**(既定。`--remove-table-on-exit` で消せる)。
@@ -137,15 +137,46 @@ netsentinel response flush                   # 緊急停止: responder の遮断
 
 ### 本番: systemd
 
-`deploy/netsentinel-responder.service` を使う(agent の手順 `docs/agent-privileges.md` の 3 と同じ流れ)。
+`docs/install.md` の 1 と 3(ユーザー・グループ・agent・core)を済ませてから、このリポジトリのルートで行う。
 
 ```bash
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin -g netsentinel netsentinel-responder
 sudo apt install nftables                                                     # /usr/sbin/nft
-sudo cp deploy/netsentinel-responder.service /etc/systemd/system/             # --allow-uid(core のユーザー)と --protect を編集する
+sudo cp deploy/netsentinel-responder.service /etc/systemd/system/
+sudo nano /etc/systemd/system/netsentinel-responder.service                   # --protect に、自分が入ってくる管理端末のアドレスを書く
 sudo systemctl daemon-reload && sudo systemctl enable --now netsentinel-responder
 journalctl -u netsentinel-responder -f                                        # 監査ログ(JSON 行)
 ```
+
+接続を許す相手はユニットの `--allow-user netsentinel`(`netsentinel.service` の `User`)で指定してあり、uid の番号を調べて書き換える必要はない。
+core 側に相手の指定は要らない(ソケットのディレクトリは `netsentinel-responder` しか書けないので、ほかのユーザーは偽のソケットを置けない)。
+
+次に、core に対応を使わせる。`/etc/netsentinel/netsentinel.toml` を次のようにして(まず `dry_run`。上の 2 と 4 の順で進める)、core を再起動する。
+`approve` / `auto` には保存先(`sqlite` か `postgres`)が要る。
+
+```toml
+[storage]
+backend = "sqlite"
+[response]
+mode = "approve"
+```
+
+```bash
+sudo systemctl restart netsentinel
+# responder に直接つなぐ操作(status / flush)は、許可されたユーザー netsentinel で実行する。下の 5 のほかのコマンドも同じ形にする
+sudo -u netsentinel /opt/netsentinel/venv/bin/netsentinel response status -c /etc/netsentinel/netsentinel.toml
+```
+
+`responder: 接続できます` が出れば完了。出ないときは:
+
+| 見えるもの | 原因 | 対処 |
+|---|---|---|
+| responder の監査ログに `denied_peer` | 接続してきたユーザーが `--allow-user` に無い | `peer_uid` と `id netsentinel` を比べる。`sudo -u netsentinel` を付ける |
+| `設定エラー: ユーザー '…' がこのシステムにありません`(起動しない) | 名前の綴り違い、またはユーザーが無い | `id <名前>` で確かめる |
+| `responder: 届きません(…)` | responder が動いていない、または core がグループ `netsentinel` に居ない | `systemctl status netsentinel-responder`、`ls -ld /run/netsentinel-responder` |
+
+以前の版のユニット(`--allow-uid …`)を使っていた場合は、`sudo /opt/netsentinel/venv/bin/pip install .` をやり直してから、ユニットをコピーし直し(`--protect` は書き直す)、
+`sudo systemctl daemon-reload && sudo systemctl restart netsentinel-responder`。
 
 | 設定 | 意味 |
 |---|---|
@@ -154,8 +185,7 @@ journalctl -u netsentinel-responder -f                                        # 
 | `ProtectSystem=strict` / `ProtectHome=yes` / `PrivateTmp` / `UMask=0077` | ファイルシステムは基本読み取り専用。書けるのは `/run/netsentinel-responder` だけ |
 | `PrivateNetwork` は付けない | ホストの nftables を操作するため |
 
-**状態: ユニットの文法は `systemd-analyze verify` で確認した。実機(WSL2 を含む)での起動・nft の実行は、この環境では未検証**
-(下の「検証」の通り、nft 自体は、検証環境の隔離したネットワーク名前空間で実際に動かして確かめた)。
+**状態: 上の手順は、隔離したネットワーク名前空間の中の systemd で確認した(起動・core からの接続・遮断の追加と解除)。実機と WSL2 では未検証**
 
 ## 7. 検証
 

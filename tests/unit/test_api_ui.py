@@ -21,7 +21,7 @@ EXPECTED_TYPES = {
 EXPECTED_HEADERS = {
     "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cross-origin-resource-policy": "same-origin",
     "cross-origin-opener-policy": "same-origin", "x-frame-options": "DENY",
-    "permissions-policy": "camera=(), microphone=(), geolocation=(), interest-cohort=()",
+    "permissions-policy": "camera=(), microphone=(), geolocation=()",  # Chromium が知らない項目を入れない(警告になる)
 }
 from netsentinel.config import ApiSection
 

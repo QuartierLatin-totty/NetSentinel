@@ -27,6 +27,7 @@ from netsentinel.config.schema import AgentSection, AppConfig, ServiceSection
 from netsentinel.core import users as users_mod
 from netsentinel.core.errors import ConfigError, IpcError
 from netsentinel.core.users import resolve_user_uids
+from netsentinel.responder.app import build_config as responder_config, build_parser as responder_parser, main as responder_main
 from netsentinel.ipc.client import IpcFrameSource
 from netsentinel.service.runner import Service
 
@@ -107,6 +108,29 @@ def test_agent_rejects_a_user_that_was_not_named(make_env) -> None:
     env = make_env(allowed_uids=resolve_user_uids([other_user()]))
     with pytest.raises(IpcError):
         env.source.control.ping()
+
+
+# ============ responder 側 ============
+
+
+def responder_allowed(*argv: str, env: dict[str, str] | None = None, euid: int = 500) -> frozenset[int]:
+    return responder_config(responder_parser().parse_args(list(argv)), env or {}, euid).allowed_uids
+
+
+def test_responder_allow_user_allows_exactly_that_user(monkeypatch) -> None:
+    fake_passwd(monkeypatch, {"netsentinel": 995})
+    assert responder_allowed("--allow-user", "netsentinel") == {995}
+    assert responder_allowed("--allow-user", "netsentinel", env={"SUDO_UID": "1000"}, euid=0) == {995}
+    assert responder_allowed("--allow-uid", "5", "--allow-user", "netsentinel") == {5, 995}
+    assert responder_allowed() == {500}  # 指定なし = これまでどおり(開発用)
+    assert responder_allowed(env={"SUDO_UID": "1000"}, euid=0) == {1000}
+
+
+def test_responder_exits_before_touching_anything_for_an_unknown_user(tmp_path, capsys) -> None:
+    sock = tmp_path / "run" / "responder.sock"
+    assert responder_main(["--socket", str(sock), "--allow-user", MISSING, "--fake-backend"]) == 2
+    assert MISSING in capsys.readouterr().err
+    assert not sock.parent.exists()
 
 
 # ============ core 側 ============

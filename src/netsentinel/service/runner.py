@@ -157,7 +157,8 @@ class Service:
         self.source: Any = None
         self.exit_reason = ""
         self.started = threading.Event()  # 取り込みの準備ができた(テスト・他のスレッドが待てる)
-        self._agent_state = ""
+        self._agent_state = ""  # 画面・systemd に出す、agent との接続の状態(pcap の再生では空のまま)
+        self._waiting_for_agent = False  # 起動時に agent が居なかった(最初の接続で「取り込みを開始しました」を出す)
         self._sampler = ProcessSampler()  # /status と公開に載せる、自プロセスの資源使用量
 
     # ------------------------------------------------------------ 外から
@@ -286,8 +287,17 @@ class Service:
         src.connect()  # つながらなくても例外にはしない(agent より先に起動してよい)。設定の誤り(AgentError)だけは、ここで終了する
         return src, src.stop
 
+    def _announce_capture(self) -> None:
+        log.info("取り込みを開始しました: source=%s storage=%s", self._source_name(), self.cfg.storage.backend)
+
     def _on_source_event(self, event: str, fields: dict) -> None:
         self._agent_state = {"connected": "agent に接続中", "reconnected": "agent に再接続しました", "disconnected": "agent との接続が切れています(再接続中)"}.get(event, event)
+        if event == "connected" and self._waiting_for_agent:  # 起動後に、初めてつながった
+            self._waiting_for_agent = False
+            self._announce_capture()
+            self._notifier.status(f"監視中: {self._source_name()}")
+        elif event in ("disconnected", "reconnected"):  # 周期のログを待たずに、systemctl status に反映する
+            self._notifier.status(f"{self._agent_state}: {self._source_name()}")
 
     # ------------------------------------------------------------ 本体
     def run(self) -> int:
@@ -374,12 +384,21 @@ class Service:
                         prev[sig] = signal.signal(sig, lambda _s, _f: self.request_stop())
                     except ValueError:  # メインスレッド以外では設定できない
                         break
+            # agent につながる前に「取り込みを開始した」とは言わない。ここより後の接続は、_on_source_event が知らせる
+            # (再接続を試すのは、下で起動する取り込みのスレッドだけなので、判定と起動の間につながることはない)
+            self._waiting_for_agent = not replay and not source.connected
+            if self._waiting_for_agent:
+                self._agent_state = "agent の接続待ち"
+                log.info("agent の接続待ちです。接続できしだい取り込みを始めます: source=%s storage=%s", self._source_name(), st.backend)
+            waiting = self._waiting_for_agent
             self._publish(monitor.view(), writer)  # (最初のスナップショットも、これで出る: 起動直後の API が 503 にならない)
             # ↑ 健全性の基準(増分の起点)を、取り込みの開始前に取る。最初の 1 tick の間の出来事も、増分として見える
             thread = threading.Thread(target=worker, name="netsentinel-pipeline", daemon=True)
+            # READY は agent が居なくても送る(core は agent より先に起動してよい。送らないと Type=notify のユニットが起動失敗になる)
+            self._notifier.ready(f"{'agent の接続待ち' if waiting else '監視中'}: {self._source_name()}")
             thread.start()
-            log.info("取り込みを開始しました: source=%s storage=%s", self._source_name(), st.backend)
-            self._notifier.ready(f"監視中: {self._source_name()}")
+            if not waiting:
+                self._announce_capture()
             self.started.set()
             self._main_loop(monitor, pipeline, done, recorder, persister, writer)
             end_reason = pipeline.stats().end_reason or "stopped"

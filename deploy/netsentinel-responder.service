@@ -23,14 +23,17 @@ Group=netsentinel
 # /run/netsentinel-responder を作る。0750: グループ netsentinel(core のユーザーが所属)だけが入れる。ソケットは 0660
 RuntimeDirectory=netsentinel-responder
 RuntimeDirectoryMode=0750
-# --allow-uid: 接続を許す core のユーザー(UID)。--protect: 追加で守るアドレス/ネットワーク(複数回指定できる)
+# --allow-user: 接続を許す core のユーザー名(netsentinel.service の User と同じ)。uid は起動時に調べる。
+# --protect: 追加で守るアドレス/ネットワーク(複数回指定できる)
 # --max-ttl / --max-entries / --max-new-per-min: responder 自身が、core の設定とは別に強制する上限(core が乗っ取られても、これは越えられない)
 # ブロックは nftables の set の timeout で消える(responder が止まっても、期限が来れば消える)。表はそのまま残る(止めても遮断は続く)
 ExecStart=/opt/netsentinel/venv/bin/python -m netsentinel.responder \
-    --socket /run/netsentinel-responder/responder.sock --allow-uid 1000 \
+    --socket /run/netsentinel-responder/responder.sock --allow-user netsentinel \
     --protect 192.168.0.0/24 --max-ttl 86400 --max-entries 256 --max-new-per-min 10 --log-level INFO
 Restart=on-failure
 RestartSec=2
+# 終了コード 2 = 引数の誤り(無いユーザー名など)。待っても直らないので、再起動を繰り返さない
+RestartPreventExitStatus=2
 
 # --- 権限: CAP_NET_ADMIN だけ ---
 AmbientCapabilities=CAP_NET_ADMIN

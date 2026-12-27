@@ -102,10 +102,11 @@ agent と core は、互いに相手のユーザーを確かめる(`SO_PEERCRED`
 
 ```bash
 systemctl is-active netsentinel-agent netsentinel       # どちらも active
-journalctl -u netsentinel -b | grep "agent に接続しました"   # この行が出れば、つながっている
+journalctl -u netsentinel -b | grep "取り込みを開始しました"   # この行が出れば、agent につながって取り込んでいる
+systemctl status netsentinel | grep Status              # 「監視中: <IF>」。「agent の接続待ち」なら、まだつながっていない
 ```
 
-`取り込みを開始しました` の行は、agent につながる前にも出る。つながったかどうかは、上の `agent に接続しました` で確かめる。
+agent が居なくても core は起動して待つ(`active` になる)。`active` だけでは、取り込めているとは限らない。
 手動で `netsentinel live` や `pcaptool record` をこの agent につなぐには、agent の許可ユーザーである `netsentinel` で実行し、agent の uid を渡す
 (agent は同時に 1 つの core だけを相手にするので、先に `sudo systemctl stop netsentinel` で core を止める):
 

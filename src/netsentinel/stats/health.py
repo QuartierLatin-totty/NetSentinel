@@ -88,7 +88,7 @@ class HealthMonitor:
         issues: list[HealthIssue] = []
         W, C = HealthLevel.WARN, HealthLevel.CRITICAL
         if not sample.capture_alive:
-            issues.append(HealthIssue(C, "capture_down", "パケットの取り込みが止まっています(agent が停止した可能性)"))
+            issues.append(HealthIssue(C, "capture_down", "パケットを取り込めていません(agent に接続できていないか、停止した可能性)"))
         if d_reconnects > 0:
             issues.append(HealthIssue(W, "agent_reconnected", (
                 f"直近 {cfg.window_s:g} 秒に agent へ {d_reconnects} 回再接続しました。切れていた間の通信は見えていません")))
