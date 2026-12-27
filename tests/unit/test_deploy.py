@@ -2,17 +2,24 @@
 
 from __future__ import annotations
 
+import pwd
+import re
+import shlex
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from netsentinel.agent.app import build_config, build_parser
 from netsentinel.cli.service_cmd import EX_CONFIG
 from netsentinel.config import example_toml, parse_config
 from netsentinel.config.schema import AppConfig
+from netsentinel.core import users as users_mod
 
-DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY = ROOT / "deploy"
 
 
 def unit(name: str) -> dict[str, list[str]]:
@@ -27,10 +34,16 @@ def unit(name: str) -> dict[str, list[str]]:
     return out
 
 
-def test_sample_toml_is_exactly_the_built_in_example_and_loads() -> None:
+def test_sample_toml_is_the_built_in_example_plus_the_agent_user() -> None:
     text = (DEPLOY / "netsentinel.toml").read_text(encoding="utf-8")
-    assert text == example_toml()  # コードの例を変えたら、deploy も更新する(ずれを検出する)
-    assert parse_config(text) == AppConfig()  # 例の値は、既定値と同じ(例を読み込んでも、挙動が変わらない)
+    default_line, deploy_line = "users = []", 'users = ["netsentinel-agent"]'
+    assert example_toml().count(default_line) == 1
+    # 違いは agent のユーザーの 1 行だけ(コードの例を変えたら、deploy も更新する)
+    assert [ln.split("#")[0].rstrip() for ln in text.splitlines()] == [
+        ln.split("#")[0].rstrip() for ln in example_toml().replace(default_line, deploy_line).splitlines()]
+    assert parse_config(example_toml()) == AppConfig()  # 例の値は、既定値と同じ
+    default = AppConfig()
+    assert parse_config(text) == replace(default, agent=replace(default.agent, users=("netsentinel-agent",)))
 
 
 def test_core_unit_is_unprivileged_and_hardened() -> None:
@@ -116,3 +129,57 @@ def test_units_have_a_memory_safety_net_well_above_the_documented_peak() -> None
     assert 440 <= mb(core["MemoryMax"][0]) <= 1000 and mb(core["MemoryHigh"][0]) < mb(core["MemoryMax"][0])
     assert 100 <= mb(agent["MemoryMax"][0]) <= 300 and mb(agent["MemoryHigh"][0]) < mb(agent["MemoryMax"][0])
     assert core["Restart"] == ["on-failure"]  # 上限で止められたら、戻す(履歴は DB から読み戻される)
+
+
+# ---------------- agent と core が、互いを許可していること(R1-1) ----------------
+
+
+def agent_unit_args():
+    text = (DEPLOY / "netsentinel-agent.service").read_text(encoding="utf-8")
+    command = text.split("ExecStart=", 1)[1].split("\nRestart=", 1)[0].replace("\\\n", " ")
+    argv = shlex.split(command)
+    return build_parser().parse_args(argv[argv.index("netsentinel.agent") + 1:])
+
+
+def test_agent_unit_allows_the_user_that_runs_the_core_by_name() -> None:
+    args = agent_unit_args()
+    assert args.allow_user == unit("netsentinel.service")["User"]
+    assert args.allow_uid == []  # 環境ごとに違う数値を、ユニットに書かない
+
+
+def test_sample_toml_trusts_the_user_that_runs_the_agent_by_name() -> None:
+    agent = parse_config((DEPLOY / "netsentinel.toml").read_text(encoding="utf-8")).agent
+    assert list(agent.users) == unit("netsentinel-agent.service")["User"]
+    assert agent.uids == ()
+
+
+@pytest.mark.parametrize(("core_uid", "agent_uid"), [(995, 996), (412, 977), (61001, 201)])
+def test_units_and_toml_accept_each_other_whatever_uids_the_system_assigns(monkeypatch, core_uid: int, agent_uid: int) -> None:
+    table = {unit("netsentinel.service")["User"][0]: core_uid, unit("netsentinel-agent.service")["User"][0]: agent_uid}
+    monkeypatch.setattr(users_mod.pwd, "getpwnam",
+                        lambda n: pwd.struct_passwd((n, "x", table[n], 0, "", "/", "/usr/sbin/nologin")))
+    assert build_config(agent_unit_args(), {}, agent_uid).allowed_uids == {core_uid}
+    assert parse_config((DEPLOY / "netsentinel.toml").read_text(encoding="utf-8")).agent.trusted_uids() == {agent_uid}
+
+
+def install_doc() -> str:
+    return (ROOT / "docs" / "install.md").read_text(encoding="utf-8")
+
+
+def test_install_guide_creates_the_users_the_units_run_as() -> None:
+    created = {line.split("#")[0].split()[-1]: line.split("#")[0].split()
+               for line in install_doc().splitlines() if line.startswith("sudo useradd")}
+    for name in ("netsentinel.service", "netsentinel-agent.service"):
+        u = unit(name)
+        words = created[u["User"][0]]
+        assert words[words.index("-g") + 1] == u["Group"][0]
+
+
+def test_install_guide_describes_the_same_permission_settings_as_the_files() -> None:
+    doc = install_doc()
+    core_user, agent_user = unit("netsentinel.service")["User"][0], unit("netsentinel-agent.service")["User"][0]
+    assert f"--allow-user {core_user}" in doc
+    assert f'users = ["{agent_user}"]' in doc
+    assert not re.search(r"--allow-uid\s+\d", doc)  # 固定の番号を書かせない
+    small = doc.split("## 5.", 1)[1].split("## 6.", 1)[0]
+    assert f'users = ["{agent_user}"]' in small  # 小型プロファイルの手順でも、この指定が抜けない

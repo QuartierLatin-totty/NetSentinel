@@ -14,6 +14,14 @@ agent(特権)と core(一般ユーザー)の 2 つのプロセスで動く。詳
 
 ## 1. 入れる
 
+agent と core は、**別々の専用ユーザー**で動かす。
+
+| 名前 | 種類 | 役割 |
+|---|---|---|
+| `netsentinel-agent` | ユーザー | agent を動かす。権限は `CAP_NET_RAW` だけ(systemd が渡す) |
+| `netsentinel` | ユーザー | core を動かす。特権なし。DB は `/var/lib/netsentinel` |
+| `netsentinel` | グループ | 上の 2 人が所属する。agent のソケット(`/run/netsentinel`)に入れるのは、このグループだけ |
+
 ```bash
 sudo groupadd --system netsentinel
 sudo useradd  --system --no-create-home --shell /usr/sbin/nologin -g netsentinel netsentinel-agent
@@ -27,11 +35,14 @@ sudo /opt/netsentinel/venv/bin/pip install .            # このリポジトリ�
 
 ```bash
 # 端末 1(特権): agent。監視するインターフェースだけを許可する
-sudo /opt/netsentinel/venv/bin/python -m netsentinel.agent --allow eth0 --allow-uid $(id -u) --ring-mb 16
+sudo /opt/netsentinel/venv/bin/python -m netsentinel.agent --allow eth0 --allow-user "$(id -un)" --ring-mb 16
 # 端末 2(一般ユーザー): core。設定ファイルは要らない(-i でインターフェースを指定するだけ)
 /opt/netsentinel/venv/bin/netsentinel live -i eth0                      # 画面で見る
 /opt/netsentinel/venv/bin/netsentinel run  -i eth0                      # 常駐サービスとして(保存先なし = 画面と API のためだけ)
 ```
+
+これは手動で動かす確認で、agent は sudo(root)で動く。3 の設定ファイル(`[agent] users` 入り)を置いたあとは、`netsentinel run` がそれを読み、
+root の agent を信用しない。手動の確認は 3 より先に行う。
 
 保存(再起動をまたぐ「初めて」の記録・アラート・フロー)を使うなら、設定ファイルに保存先だけ書く(既定の保存先は SQLite):
 
@@ -39,6 +50,7 @@ sudo /opt/netsentinel/venv/bin/python -m netsentinel.agent --allow eth0 --allow-
 # /etc/netsentinel/netsentinel.toml(変えたい行だけ書けばよい。他は既定値)
 [agent]
 iface = "eth0"
+# users = ["netsentinel-agent"]   # 3 の systemd 構成で使うなら、この行が必要(上の手動の確認では書かない)
 [storage]
 backend = "sqlite"          # /var/lib/netsentinel/netsentinel.db(0600 で作られる)
 ```
@@ -48,14 +60,71 @@ backend = "sqlite"          # /var/lib/netsentinel/netsentinel.db(0600 で作ら
 
 ## 3. 常駐させる(systemd)
 
+1 の手順(ユーザーの作成とインストール)を済ませてから、このリポジトリのルートで行う。
+
 ```bash
+IFACE=eth0                      # 監視するインターフェース名(`ip -br link` で確認して書き換える)
+
 sudo cp deploy/netsentinel-agent.service deploy/netsentinel.service /etc/systemd/system/
 sudo install -d -o root -g netsentinel -m 0750 /etc/netsentinel
-sudo install -o root -g netsentinel -m 0640 deploy/netsentinel.toml /etc/netsentinel/netsentinel.toml   # 編集して使う
-# agent のユニットの --allow eth0 / --allow-uid(core を動かすユーザーの uid)を、自分の環境に合わせる
-sudo systemctl daemon-reload && sudo systemctl enable --now netsentinel-agent netsentinel
-journalctl -u netsentinel -f                                            # 「取り込みを開始しました」が出れば動いている
+sudo install -o root -g netsentinel -m 0640 deploy/netsentinel.toml /etc/netsentinel/netsentinel.toml
+
+# インターフェース名は、agent(許可する IF)と core(監視する IF)の 2 か所に同じものを書く
+sudo sed -i "s/--allow eth0 /--allow $IFACE /" /etc/systemd/system/netsentinel-agent.service
+sudo sed -i "s/^iface = \"\"/iface = \"$IFACE\"/" /etc/netsentinel/netsentinel.toml
+
+# 起動前の検査(指定したユーザーが無い、キーの綴りが違う、などはここで分かる)
+sudo -u netsentinel /opt/netsentinel/venv/bin/netsentinel config check -c /etc/netsentinel/netsentinel.toml
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now netsentinel-agent netsentinel
 ```
+
+保存先の既定は `none`(何も残らない)。残すなら `/etc/netsentinel/netsentinel.toml` の `[storage] backend` を `"sqlite"` にする。
+
+### 3.1 接続の許可設定
+
+agent と core は、互いに相手のユーザーを確かめる(`SO_PEERCRED`)。同梱のファイルは**ユーザー名**で指定してあるので、uid の番号を調べて書き換える必要はない。
+
+| 何を許可するか | 書く場所 | 値 |
+|---|---|---|
+| agent が受け付ける core | `netsentinel-agent.service` の `ExecStart` | `--allow-user netsentinel`(`netsentinel.service` の `User`) |
+| core が信用する agent | `netsentinel.toml` の `[agent]` | `users = ["netsentinel-agent"]`(`netsentinel-agent.service` の `User`) |
+
+* ユーザー名を変えるときは、この表の 2 か所と、それぞれのユニットの `User` をそろえる。
+* 指定した相手**だけ**を許可する(root も含まれない)。数値の `--allow-uid` / `uids` もそのまま使え、名前と併用すると両方を許可する。
+* 無いユーザー名を書くと、起動しない(agent は終了コード 2、core は 78。どちらも再起動を繰り返さない)。
+* 以前の手順で入れた場合: `/etc/systemd/system/netsentinel-agent.service` の `--allow-uid …` を `--allow-user netsentinel` に置き換え、
+  `/etc/netsentinel/netsentinel.toml` の `[agent]` に `users = ["netsentinel-agent"]` を書く。そのあと `sudo /opt/netsentinel/venv/bin/pip install .` をやり直してから、
+  `sudo systemctl daemon-reload && sudo systemctl restart netsentinel-agent netsentinel`。
+
+### 3.2 起動の確認
+
+```bash
+systemctl is-active netsentinel-agent netsentinel       # どちらも active
+journalctl -u netsentinel -b | grep "agent に接続しました"   # この行が出れば、つながっている
+```
+
+`取り込みを開始しました` の行は、agent につながる前にも出る。つながったかどうかは、上の `agent に接続しました` で確かめる。
+手動で `netsentinel live` や `pcaptool record` をこの agent につなぐには、agent の許可ユーザーである `netsentinel` で実行し、agent の uid を渡す
+(agent は同時に 1 つの core だけを相手にするので、先に `sudo systemctl stop netsentinel` で core を止める):
+
+```bash
+sudo -u netsentinel /opt/netsentinel/venv/bin/netsentinel live -i "$IFACE" --agent-uid "$(id -u netsentinel-agent)"
+```
+
+### 3.3 つながらないとき
+
+```bash
+journalctl -u netsentinel -u netsentinel-agent -b -n 50
+```
+
+| ログに出る内容 | 原因 | 対処 |
+|---|---|---|
+| agent: `許可されていない接続を拒否しました (uid=…)` | core のユーザーが、agent の `--allow-user` に無い | `id netsentinel` の uid とログの uid を比べ、agent のユニットを直す |
+| core: `想定外のユーザー(uid=…)で動いています` | agent のユーザーが、`[agent] users` に無い | `[agent] users` を agent のユニットの `User` に合わせる |
+| `ユーザー '…' がこのシステムにありません` | 名前の綴り違い、または 1 の `useradd` をしていない | `id <名前>` で確かめる |
+| core: `agent に接続できません(…)` の末尾が `Permission denied` か `No such file or directory` | core がグループ `netsentinel` に入っていない、または agent が動いていない | `id netsentinel`、`systemctl status netsentinel-agent`、`ls -ld /run/netsentinel` |
 
 | ユニットの安全網 | 値 | 意味 |
 |---|---|---|
@@ -80,7 +149,9 @@ journalctl -u netsentinel -f                                            # 「取
 
 ```bash
 netsentinel config example --profile small          # 小型プロファイル(覚える量だけを小さくした、短い TOML)を出す
-sudo cp deploy/netsentinel-small.toml /etc/netsentinel/netsentinel.toml   # そのまま使うなら(iface は -i か [agent] で足す)
+sudo install -o root -g netsentinel -m 0640 deploy/netsentinel-small.toml /etc/netsentinel/netsentinel.toml   # そのまま使うなら
+# 小型の TOML には [agent] が無いので、接続先の指定を足す(足さないと core が agent を信用しない)
+printf '\n[agent]\niface = "%s"\nusers = ["netsentinel-agent"]\n' "$IFACE" | sudo tee -a /etc/netsentinel/netsentinel.toml
 # agent のユニットを --ring-mb 8 にする(agent のメモリが約 14 MB 減る)
 ```
 

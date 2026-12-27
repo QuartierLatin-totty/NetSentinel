@@ -19,11 +19,14 @@ Group=netsentinel
 RuntimeDirectory=netsentinel
 RuntimeDirectoryMode=0750
 # --ring-mb: mmap 受信リングの大きさ(MiB)。rmem_max に縛られず取りこぼしが減る。0 で従来のソケット方式(docs/agent-privileges.md の 5)
-# --allow-uid: 接続を許す core のユーザー(UID)。--socket-gid は不要(Group=netsentinel で作られる)
+# --allow-user: 接続を許す core のユーザー名(netsentinel.service の User と同じ)。uid は起動時に調べる。
+#   core 側は netsentinel.toml の [agent] users に、このユニットの User を書く。--socket-gid は不要(Group=netsentinel で作られる)
 ExecStart=/opt/netsentinel/venv/bin/python -m netsentinel.agent \
-    --run-dir /run/netsentinel --allow eth0 --allow-uid 1000 --ring-mb 16 --log-level INFO
+    --run-dir /run/netsentinel --allow eth0 --allow-user netsentinel --ring-mb 16 --log-level INFO
 Restart=on-failure
 RestartSec=2
+# 終了コード 2 = 引数の誤り(無いユーザー名など)。待っても直らないので、再起動を繰り返さない
+RestartPreventExitStatus=2
 
 # --- 権限: CAP_NET_RAW だけ ---
 AmbientCapabilities=CAP_NET_RAW

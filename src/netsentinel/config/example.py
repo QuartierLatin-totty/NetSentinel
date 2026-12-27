@@ -9,7 +9,8 @@ EXAMPLE = '''\
 
 [agent]                       # 特権を持つ capture-agent への接続(agent 自身の許可 IF などは agent の起動引数にある)
 run_dir = "/run/netsentinel"  # agent のソケットがあるディレクトリ
-uids = []                     # agent として許容する uid(空 = root と自分自身)。専用ユーザーで動かすなら、その uid
+uids = []                     # agent として許容する uid(uids と users が両方とも空 = root と自分自身)
+users = []                    # 同じことをユーザー名で指定する。専用ユーザーで動かすなら ["netsentinel-agent"]
 iface = ""                    # 監視するインターフェース(netsentinel run では必須。agent が許可しているもの)
 # snaplen = 2048              # 1 フレームあたりの取得バイト数(既定 2048。agent の --max-snaplen 以下にする。小さいと長い DNS 名・TLS が解析できない)
 # bpf_filter = "not port 22"  # カーネルで絞る BPF 式(省略 = 全部)

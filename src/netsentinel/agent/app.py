@@ -21,6 +21,7 @@ from netsentinel.capture.engines import AfPacketEngine, AutoEngine, RingEngine
 from netsentinel.capture.interfaces_list import list_interfaces
 from netsentinel.core.errors import IpcError
 from netsentinel.core.interfaces import CaptureEngine
+from netsentinel.core.users import resolve_user_uids
 from netsentinel.ipc.server import AgentConfig, AgentServer
 
 DEFAULT_RUN_DIR = Path("/run/netsentinel")
@@ -36,7 +37,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow", dest="allow", action="append", default=[], metavar="IFACE",
                    help="キャプチャを許可するインターフェース(必須。複数指定可)")
     p.add_argument("--allow-uid", dest="allow_uid", action="append", type=int, default=[], metavar="UID",
-                   help="接続を許可する uid(複数指定可。既定: sudo の実行者、なければ自分自身)")
+                   help="接続を許可する uid(複数指定可。--allow-user と合わせて指定がなければ、sudo の実行者、なければ自分自身)")
+    p.add_argument("--allow-user", dest="allow_user", action="append", default=[], metavar="NAME",
+                   help="接続を許可するユーザー名(複数指定可。起動時に uid を調べる。無いユーザーは起動エラー)")
     p.add_argument("--socket-uid", type=int, default=None, help="ソケットの所有者 uid(既定: sudo の実行者)")
     p.add_argument("--socket-gid", type=int, default=None, help="ソケットの所有者 gid(既定: sudo の実行者)")
     p.add_argument("--default-snaplen", type=int, default=256)
@@ -62,7 +65,9 @@ def build_config(args: argparse.Namespace, env: Mapping[str, str], euid: int) ->
     sudo_uid, sudo_gid = _env_int(env, "SUDO_UID"), _env_int(env, "SUDO_GID")
     invoked_via_sudo = euid == 0 and sudo_uid is not None  # root かつ sudo 経由のときだけ SUDO_* を信用する
 
-    allowed_uids = frozenset(args.allow_uid) or frozenset({sudo_uid if invoked_via_sudo else euid})  # type: ignore[arg-type]
+    allowed_uids = frozenset(args.allow_uid) | resolve_user_uids(args.allow_user)
+    if not allowed_uids:  # 何も指定しなければ、開発用の既定(指定したときは、指定した相手だけ)
+        allowed_uids = frozenset({sudo_uid if invoked_via_sudo else euid})  # type: ignore[arg-type]
     socket_uid = args.socket_uid if args.socket_uid is not None else (sudo_uid if invoked_via_sudo else None)
     socket_gid = args.socket_gid if args.socket_gid is not None else (sudo_gid if invoked_via_sudo else None)
     return AgentConfig(

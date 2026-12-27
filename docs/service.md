@@ -144,10 +144,10 @@ core は agent を `Wants=`(`Requires=` ではない)にしている: agent が�
 
 手順の要点(詳細は `deploy/` の各ファイルの先頭コメント):
 ```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin netsentinel      # agent 側の手順は docs/agent-privileges.md
+# ユーザーとグループの作成・インストールは docs/install.md の 1(agent と core は別ユーザー、共通のグループ netsentinel)
 sudo install -d -o root -g netsentinel -m 0750 /etc/netsentinel
-sudo install -o root -g netsentinel -m 0640 deploy/netsentinel.toml /etc/netsentinel/netsentinel.toml   # 編集: [agent] iface, [storage] backend
-sudo cp deploy/netsentinel.service /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo install -o root -g netsentinel -m 0640 deploy/netsentinel.toml /etc/netsentinel/netsentinel.toml   # 編集: [agent] iface, [storage] backend([agent] users は入っている)
+sudo cp deploy/netsentinel-agent.service deploy/netsentinel.service /etc/systemd/system/ && sudo systemctl daemon-reload   # agent の --allow を監視する IF に
 sudo systemctl enable --now netsentinel-agent netsentinel
 journalctl -u netsentinel -f
 ```

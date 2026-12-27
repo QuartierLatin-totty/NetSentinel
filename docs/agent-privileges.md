@@ -8,7 +8,7 @@ agent に必要な権限は `CAP_NET_RAW`(AF_PACKET ソケットを作る権限)
 | agent が持つもの | `CAP_NET_RAW` のみ(root は不要) |
 | core が持つもの | なし(AF_PACKET を開こうとすると PermissionError になる ← テストで実証済み) |
 | 通信路 | `<run-dir>/control.sock`(JSON 制御)、`<run-dir>/data.sock`(フレーム配送)。AF_UNIX / SEQPACKET |
-| 相手の確認 | 両側で `SO_PEERCRED` により接続相手の uid を検査(agent は `--allow-uid`、core は `agent_uids`) |
+| 相手の確認 | 両側で `SO_PEERCRED` により接続相手の uid を検査(agent は `--allow-user` / `--allow-uid`、core は `[agent] users` / `uids`) |
 | 取れる範囲 | `--allow` で列挙したインターフェースだけ。core は許可外を指定できず、BPF のバイト列も送れない(式だけ送り、agent がコンパイル) |
 
 ## 1. 開発時(WSL2 / 手元): sudo で起動
@@ -68,7 +68,8 @@ PYTHONPATH=src .venv/bin/python-cap -m netsentinel.agent --allow eth0 --run-dir 
 ```bash
 sudo groupadd --system netsentinel
 sudo useradd  --system --no-create-home --shell /usr/sbin/nologin -g netsentinel netsentinel-agent
-sudo usermod  -aG netsentinel <coreを動かすユーザー>        # core がソケットに入れるように
+sudo useradd  --system --home-dir /var/lib/netsentinel --create-home --shell /usr/sbin/nologin -g netsentinel netsentinel
+# core を別のユーザーで動かすなら、そのユーザーを netsentinel グループに入れ、agent の --allow-user をその名前にする
 
 sudo install -d -o root -g root -m 755 /opt/netsentinel
 sudo python3 -m venv /opt/netsentinel/venv && sudo /opt/netsentinel/venv/bin/pip install .   # root 所有 = 書き換え不可
@@ -93,7 +94,8 @@ WSL2 上での実起動は未検証。** WSL2 で試すには `/etc/wsl.conf` �
 ### core 側の設定(Step 5 で CLI に組み込む)
 
 agent が `netsentinel-agent` ユーザーで動く場合、core は既定(agent は root か自分自身)では agent を信用しない。
-`IpcFrameSource(run_dir, agent_uids={<netsentinel-agent の uid>})` で明示すること。
+`netsentinel.toml` の `[agent] users = ["netsentinel-agent"]`(同梱の設定に入っている)で明示する。agent 側は `--allow-user netsentinel`(同梱のユニットに入っている)。
+手順は `docs/install.md` の 3。
 これは意図した挙動で、「ソケットを横取りして偽の agent になる」攻撃を防ぐ(core は agent の uid を確認してから接続を信用する)。
 
 ## 4. 失敗したときの見え方
@@ -104,7 +106,7 @@ agent が `netsentinel-agent` ユーザーで動く場合、core は既定(agent
 | `--allow` に無いインターフェース | `not_allowed` |
 | 不正なフィルタ式 | `invalid_filter`(どこが悪いかのメッセージ付き) |
 | core が落ちた / 接続が切れた | agent は**キャプチャを止める**(`stop_reason=control_disconnected`)。誰も見ていない通信を取り続けない |
-| `--allow-uid` に無いユーザーが接続 | 接続直後に切断(ログに uid が残る) |
+| `--allow-user` / `--allow-uid` に無いユーザーが接続 | 接続直後に切断(ログに uid が残る) |
 
 ## 5. 受信リング(mmap)— 追加の権限は要らない(Step 12)
 
