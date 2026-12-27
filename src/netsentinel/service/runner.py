@@ -132,6 +132,7 @@ class Service:
         if duration is not None and duration <= 0:
             raise ValueError("duration は正の数にしてください")
         self.cfg = cfg
+        self._agent_uids: frozenset[int] | None = None  # run() で [agent] uids / users から決める
         self._response_facts = response_facts  # テスト用: この機器のアドレスなどの読み取りを差し替える
         self._env = os.environ if env is None else env
         self._repo_override = repo
@@ -278,7 +279,7 @@ class Service:
                 return bpf is None or bpf(frame)
 
             return PcapFileSource(self._pcap, speed=self._speed, frame_filter=keep), None
-        uids = frozenset(a.uids) if a.uids else None
+        uids = self._agent_uids
         policy = ReconnectPolicy(a.reconnect_initial_s, a.reconnect_max_s, a.reconnect_factor, a.give_up_after_s)
         src = ReconnectingFrameSource(lambda: IpcFrameSource(a.run_dir, agent_uids=uids), a.iface, snaplen=a.snaplen, bpf_filter=a.bpf_filter,
                                       policy=policy, listener=self._on_source_event)
@@ -300,6 +301,11 @@ class Service:
                 raise ConfigError("[api] API は root では動かせません(攻撃者が作れる入力を扱うため)。専用ユーザーで netsentinel run を動かしてください")
             self._token = read_api_token(cfg.api.token_env, cfg.api.token_file, self._env)
         replay = self._pcap is not None
+        if not replay:  # 無いユーザー名は、DB に run を作る前に設定の誤りとして止める
+            try:
+                self._agent_uids = cfg.agent.trusted_uids()
+            except ValueError as exc:
+                raise ConfigError(f"[agent] users: {exc}") from exc
         loopback_names = set(cfg.agent.loopback_interfaces)
         if not replay and cfg.agent.iface == "lo":
             loopback_names.add("lo")

@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from netsentinel.core.users import resolve_user_uids
 from netsentinel.detect import DetectConfig
 from netsentinel.flow import FlowConfig
 from netsentinel.response.config import ResponseConfig
@@ -31,7 +32,8 @@ class AgentSection:
     起動引数(systemd のユニット)にある。ここは core 側が「どの agent に、何を頼むか」。"""
 
     run_dir: Path = DEFAULT_RUN_DIR
-    uids: tuple[int, ...] = ()  # agent として許容する uid(空 = root と自分自身)
+    uids: tuple[int, ...] = ()  # agent として許容する uid(uids と users の両方が空 = root と自分自身)
+    users: tuple[str, ...] = ()  # 同じことをユーザー名で指定する(起動時に uid を調べる)。uids と併用したら両方を許す
     iface: str = ""  # 監視するインターフェース(run では必須)
     snaplen: int | None = MONITOR_SNAPLEN  # None = agent の既定(256。長い DNS 名などが切れる)
     bpf_filter: str | None = None
@@ -46,12 +48,21 @@ class AgentSection:
             raise ValueError("snaplen は 64〜65535 にしてください")
         if any(u < 0 for u in self.uids):
             raise ValueError("uids は 0 以上にしてください")
+        if any(not u for u in self.users):
+            raise ValueError("users に空の名前は指定できません")
         if not 0 < self.reconnect_initial_s <= self.reconnect_max_s:
             raise ValueError("0 < reconnect_initial_s <= reconnect_max_s にしてください")
         if self.reconnect_factor < 1:
             raise ValueError("reconnect_factor は 1 以上にしてください")
         if self.give_up_after_s < 0:
             raise ValueError("give_up_after_s は 0 以上にしてください")
+
+    def trusted_uids(self) -> frozenset[int] | None:
+        """agent として信用する uid。指定がなければ None(接続側の既定 = root と自分自身)。
+
+        無いユーザー名があれば ValueError。読み込み時ではなく使うときに調べる(設定の例は、ユーザーの無い機器でも読める)。
+        """
+        return frozenset(self.uids) | resolve_user_uids(self.users) or None
 
 
 @dataclass(frozen=True, slots=True)

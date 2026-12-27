@@ -139,6 +139,10 @@ def config_main(argv: Sequence[str] | None = None, *, env: dict[str, str] | None
         if args.cmd == "show":
             print(json.dumps(config_to_dict(cfg), indent=2, ensure_ascii=False, sort_keys=True), file=out)
             return 0
+        try:
+            cfg.agent.trusted_uids()
+        except ValueError as exc:
+            raise ConfigError(f"[agent] users: {exc}") from exc
         problems = readiness_warnings(cfg, env)
     except ConfigError as exc:
         return _fail(f"NG: {exc}", EX_CONFIG)
