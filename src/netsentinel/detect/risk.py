@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from netsentinel.core.models import Alert
 from netsentinel.detect.config import CorrelateConfig
 from netsentinel.detect.correlate import host_of
-from netsentinel.detect.netset import IpSet
+from netsentinel.detect.netset import HomeNets, IpSet
 
 _NS = 1_000_000_000
 SEVERITY_WEIGHT = {1: 1.0, 2: 3.0, 3: 8.0}  # 低 / 中 / 高
@@ -55,7 +55,7 @@ def alert_points(a: Alert, now_ns: int, half_life_s: float) -> float:
     return SEVERITY_WEIGHT.get(int(a.severity), 1.0) * CONFIDENCE_FACTOR.get(int(a.confidence), 1.0) * 0.5 ** (age_s / half_life_s)
 
 
-def rank_hosts(alerts: Iterable[Alert], home: IpSet, now_ns: int, cfg: CorrelateConfig | None = None) -> list[HostRisk]:
+def rank_hosts(alerts: Iterable[Alert], home: IpSet | HomeNets, now_ns: int, cfg: CorrelateConfig | None = None) -> list[HostRisk]:
     """点数の大きい順(同点は、新しい検知があるほう、ホストの順)。"""
     cfg = cfg or CorrelateConfig()
     acc: dict[str, dict[str, list]] = {}  # host → detector → [raw, count, {kind}]

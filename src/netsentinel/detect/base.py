@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from netsentinel.core.models import Alert, Confidence, DnsEvent, FlowRecord, PacketSummary, RawFrame, TlsEvent
 from netsentinel.detect.aggregate import FeatureAggregator
 from netsentinel.detect.history import FlowUpdate, HostHistory
-from netsentinel.detect.netset import IpSet
+from netsentinel.detect.netset import HomeNets, IpSet
 
 Emit = Callable[[Alert], None]
 
@@ -33,7 +33,7 @@ def confidence_for(observed: float, threshold: float) -> Confidence:
 
 @dataclass(frozen=True, slots=True)
 class DetectContext:
-    home: IpSet  # 「内部」のアドレス
+    home: IpSet | HomeNets  # 「内部」のアドレス
     loopback_ifindexes: frozenset[int] = field(default_factory=frozenset)  # IN 側の複製を数えない IF
     features: FeatureAggregator | None = None  # 内部ホストごとの集計(エンジンが 1 つだけ持ち、検知器は読むだけ)
     history: HostHistory | None = None  # 「初めて」の記録と 1 時間ごとの基準線(Step 18。エンジンが持ち、検知器は読むだけ)

@@ -104,6 +104,24 @@ def parse_set(items: tuple[str, ...] | list[str]) -> IpSet:
     return s
 
 
+class HomeNets:
+    """「内部」の範囲。設定の範囲に、動いている間に分かったプレフィックス(この LAN のグローバル IPv6)を足せる。
+
+    差し替えは参照 1 つの代入なので、読む側のスレッド(API など)に排他は要らない。
+    """
+
+    def __init__(self, base: tuple[str, ...] | list[str]) -> None:
+        self._base = tuple(base)
+        self._current = parse_set(self._base)
+
+    def set_local(self, networks: tuple[str, ...] | list[str]) -> None:
+        """足す分を丸ごと入れ替える(空なら、設定の範囲だけに戻る)。"""
+        self._current = parse_set(self._base + tuple(networks))
+
+    def __contains__(self, packed: object) -> bool:
+        return packed in self._current
+
+
 def ip_text(packed: bytes) -> str:
     """パック済みのアドレスを文字列に(IPv4 射影は IPv4 で)。読めなければ ""。"""
     if len(packed) in (4, 16):

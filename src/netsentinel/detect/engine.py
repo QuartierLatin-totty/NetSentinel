@@ -30,7 +30,7 @@ from netsentinel.detect.aggregate import FeatureAggregator
 from netsentinel.detect.base import DetectContext, Detector
 from netsentinel.detect.config import DetectConfig
 from netsentinel.detect.history import HostHistory, is_special_addr
-from netsentinel.detect.netset import PRIVATE_NETWORKS, parse_set
+from netsentinel.detect.netset import PRIVATE_NETWORKS, HomeNets, ip_text, parse_set
 
 log = logging.getLogger("netsentinel.detect")
 
@@ -133,7 +133,7 @@ class DetectionEngine:
         self.cfg = cfg or DetectConfig()
         self._sinks = list(on_alert)
         self._allow = parse_set(self.cfg.allowlist)
-        home = parse_set(self.cfg.home_nets or PRIVATE_NETWORKS)
+        home = HomeNets(self.cfg.home_nets or PRIVATE_NETWORKS)
         # 内部ホストごとの集計は、使う検知器があるときだけ持つ(検知器を直接渡すとき = 試験では、いつも持つ)
         self.features = (FeatureAggregator(home, self.cfg.aggregate, loopback_ifindexes=loopback_ifindexes)
                          if detectors is not None or _needs_features(self.cfg) else None)
@@ -146,6 +146,7 @@ class DetectionEngine:
         self._tls_feed = _TlsFeed()
         self.ctx = DetectContext(home=home, loopback_ifindexes=loopback_ifindexes, features=self.features, history=self.history)
         self._home = home
+        self._foreign_v6_warned = False
         self._now = 0  # 最後に見たフロー・パケットの時刻(学習の残りの計算用)
         self._feat_sec = -1  # 最後に集計を調べた(パケット時刻の)秒
         self._last_ts = 0  # 最後に見たパケットの時刻
@@ -311,7 +312,29 @@ class DetectionEngine:
         if self.history is not None:  # 検知器のあとに記録する(いまの問い合わせ自身で、名前が「知っているもの」にならないように)
             self._guard(self._hist_feed, self.history.on_dns, events)  # type: ignore[arg-type]
 
+    @property
+    def home(self) -> HomeNets:
+        """いま「内部」とみなしている範囲(相関・危険度順の API が、同じ範囲を使う)。"""
+        return self._home
+
+    def set_local_networks(self, networks: Sequence[str]) -> None:
+        """設定の home_nets に足す範囲(この LAN のグローバル IPv6 プレフィックス)を入れ替える。パケットの処理と同じ排他のもとで呼ぶ。"""
+        self._home.set_local(tuple(networks))
+        if self.features is not None:
+            self.features.forget_home_cache()
+
+    def _check_foreign_v6(self, record: FlowRecord) -> None:
+        """グローバル IPv6 どうしで、どちらも内部でない通信は、内部の端末を外部と取り違えている印(1 回だけ知らせる)。"""
+        c, s, home = record.client_addr, record.server_addr, self._home
+        if len(c) != 16 or len(s) != 16 or c[0] & 0xE0 != 0x20 or s[0] & 0xE0 != 0x20 or c in home or s in home:
+            return
+        self._foreign_v6_warned = True
+        log.warning("グローバル IPv6 の通信で、どちら側も内部の範囲にありません(例: %s → %s)。どちらかがこの LAN の端末なら、"
+                    "[detect] home_nets にそのプレフィックスを足してください", ip_text(c), ip_text(s))
+
     def on_flow(self, record: FlowRecord) -> None:
+        if not self._foreign_v6_warned and isinstance(record, FlowRecord):  # 壊れた入力の隔離は、下の _guard に任せる
+            self._check_foreign_v6(record)
         for d in self._flow:
             self._guard(d, d.on_flow, record)
         if self.history is not None:  # 検知器のあとに入れる(このフロー自身で、相手が「知っている相手」にならないように)

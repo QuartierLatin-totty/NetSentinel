@@ -171,6 +171,12 @@ class Monitor:
                         detect=detect, recent_alerts=tuple(self.detect.recent(RECENT_ALERTS_IN_VIEW)) if self.detect is not None else (),
                         finished=finished, notes=notes)
 
+    def set_local_networks(self, networks: Sequence[str]) -> None:
+        """「内部」に足す範囲を、検知に渡す(パケットの処理と同じ排他で)。"""
+        if self.detect is not None:
+            with self.lock:
+                self.detect.set_local_networks(networks)
+
     def locked(self) -> AbstractContextManager[Any]:
         """consumer の中身(FlowTable など)を直接読み書きするときの排他(`with monitor.locked(): …`)。"""
         return self.lock

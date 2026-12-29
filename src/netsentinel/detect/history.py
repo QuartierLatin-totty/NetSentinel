@@ -26,7 +26,7 @@ from typing import NamedTuple
 from netsentinel.core.models import SEEN_KINDS, DnsEvent, FlowRecord, HostHourRow, SeenRow, TlsEvent, TlsRow
 from netsentinel.core.models.tls_event import TLS_OK
 from netsentinel.detect.config import BaselineConfig, HistoryConfig, TlsConfig
-from netsentinel.detect.netset import IpSet, ip_text
+from netsentinel.detect.netset import HomeNets, IpSet, ip_text
 from netsentinel.detect.tls_history import TlsStore
 
 _NS = 1_000_000_000
@@ -345,7 +345,7 @@ class FlowUpdate(NamedTuple):
 class HostHistory:
     """SeenStore と HourlyBaseline をまとめた、エンジンが持つ 1 つの窓口。"""
 
-    def __init__(self, cfg: HistoryConfig, baseline: BaselineConfig | None, home: IpSet, tls: TlsConfig | None = None) -> None:
+    def __init__(self, cfg: HistoryConfig, baseline: BaselineConfig | None, home: IpSet | HomeNets, tls: TlsConfig | None = None) -> None:
         self.cfg = cfg
         tcfg = tls or TlsConfig()
         self.seen = SeenStore(cfg.max_entries, cfg.max_per_host)

@@ -107,6 +107,15 @@ systemctl status netsentinel | grep Status              # 「監視中: <IF>」�
 ```
 
 agent が居なくても core は起動して待つ(`active` になる)。`active` だけでは、取り込めているとは限らない。
+
+LAN でグローバル IPv6(`2` か `3` で始まるアドレス)を使っているなら、内部の範囲に入ったかも確かめる。
+
+```bash
+ip -6 addr show dev "$IFACE" scope global                                   # この IF のアドレス
+journalctl -u netsentinel -b | grep "IPv6 のプレフィックス"                  # 「内部として扱います: …」が出る
+```
+
+出ない・警告が出るときは、`[detect] home_nets` にプレフィックスを書く(`docs/detect.md` の「内部の範囲とグローバル IPv6」)。
 手動で `netsentinel live` や `pcaptool record` をこの agent につなぐには、agent の許可ユーザーである `netsentinel` で実行し、agent の uid を渡す
 (agent は同時に 1 つの core だけを相手にするので、先に `sudo systemctl stop netsentinel` で core を止める):
 

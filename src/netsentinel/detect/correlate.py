@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 from netsentinel.core.models import Alert, Severity
 from netsentinel.detect.config import CorrelateConfig
-from netsentinel.detect.netset import PRIVATE_NETWORKS, IpSet, parse_set
+from netsentinel.detect.netset import PRIVATE_NETWORKS, HomeNets, IpSet, parse_set
 
 MAX_ALERTS_PER_INCIDENT = 200
 MAX_PEERS = 8
@@ -90,7 +90,7 @@ def _packed(text: str) -> bytes:
         return b""
 
 
-def host_of(alert: Alert, home: IpSet) -> tuple[str, str]:
+def host_of(alert: Alert, home: IpSet | HomeNets) -> tuple[str, str]:
     """(ホスト, 相手)。ホストが決められなければ ("", "")。"""
     src, dst = alert.src, alert.dst
     if src and _packed(src) in home:
@@ -134,7 +134,7 @@ class _Open:
         return Incident(self.host, self.start, self.end, self.count, self.max_sev, dets, peers, stages, tuple(self.alerts))
 
 
-def correlate(alerts: Iterable[Alert], home: IpSet, cfg: CorrelateConfig | None = None) -> list[Incident]:
+def correlate(alerts: Iterable[Alert], home: IpSet | HomeNets, cfg: CorrelateConfig | None = None) -> list[Incident]:
     """アラートを incident にまとめる。新しい順(end_ns の降順、同時刻はホストの順)。ホストが決められないアラートは、まとめない。"""
     cfg = cfg or CorrelateConfig()
     window, span = int(cfg.window_s * _NS), int(cfg.max_span_s * _NS)

@@ -21,7 +21,7 @@ from netsentinel.core.models import PacketSummary, RawFrame
 from netsentinel.core.models.packet import PROTO_TCP, TCP_ACK, TCP_RST, TCP_SYN
 from netsentinel.core.models.raw_frame import Direction
 from netsentinel.detect.config import AggregateConfig
-from netsentinel.detect.netset import IpSet
+from netsentinel.detect.netset import HomeNets, IpSet
 
 NS = 1_000_000_000
 _IN = Direction.IN
@@ -58,7 +58,7 @@ class HostFeatures:
 
 
 class FeatureAggregator:
-    def __init__(self, home: IpSet, cfg: AggregateConfig | None = None, *, loopback_ifindexes: frozenset[int] = frozenset()) -> None:
+    def __init__(self, home: IpSet | HomeNets, cfg: AggregateConfig | None = None, *, loopback_ifindexes: frozenset[int] = frozenset()) -> None:
         self.cfg = cfg or AggregateConfig()
         self._home = home
         self._loop = loopback_ifindexes
@@ -102,6 +102,10 @@ class FeatureAggregator:
             self._home_cache.clear()
         r = self._home_cache[addr] = addr in self._home
         return r
+
+    def forget_home_cache(self) -> None:
+        """内部の範囲が変わったので、覚えた「内部かどうか」を捨てる。"""
+        self._home_cache.clear()
 
     def take_dirty(self) -> set[bytes]:
         """前回からの間に数字が変わったホストを返し、空にする。"""

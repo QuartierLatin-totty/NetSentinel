@@ -517,6 +517,7 @@ class DetectConfig:
     enabled: bool = True
     allowlist: tuple[str, ...] = ()  # このアドレス / ネットワークが関わるアラートは出さない(自分の脆弱性スキャナなど)
     home_nets: tuple[str, ...] = ()  # 「内部」とみなす範囲(空 = プライベートアドレス全般)
+    home_ipv6: str = "auto"  # 監視 IF のグローバル IPv6 プレフィックスを内部に足すか: "auto"(home_nets が空なら足す)/ "always" / "off"
     recent_max: int = 200  # 画面・API 用に、メモリに覚えておく直近のアラートの数
     max_cooldown_keys: int = 10_000
     port_scan: PortScanConfig = field(default_factory=PortScanConfig)
@@ -542,6 +543,8 @@ class DetectConfig:
     def __post_init__(self) -> None:
         _check_nets("allowlist", self.allowlist)
         _check_nets("home_nets", self.home_nets)
+        if self.home_ipv6 not in ("auto", "always", "off"):
+            raise ValueError(f'home_ipv6 は "auto" / "always" / "off" のどれかにしてください: {self.home_ipv6!r}')
         if self.recent_max < 1 or self.max_cooldown_keys < 1:
             raise ValueError("recent_max / max_cooldown_keys は 1 以上にしてください")
         if self.baseline.enabled and not self.history.enabled:

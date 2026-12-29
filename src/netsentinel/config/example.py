@@ -95,6 +95,7 @@ ws_idle_timeout_s = 60.0      # クライアントから何も届かない(ping 
 enabled = true
 allowlist = []                # このアドレス / ネットワーク(CIDR)が関わるアラートは出さない(自分の脆弱性スキャナなど)
 home_nets = []                # 「内部」とみなす範囲(空 = プライベートアドレス全般)
+home_ipv6 = "auto"            # 監視 IF のグローバル IPv6 プレフィックスも内部にする: auto(home_nets が空なら)/ always / off
 recent_max = 200              # 画面・API 用に覚えておく直近のアラートの数
 max_cooldown_keys = 10000
 

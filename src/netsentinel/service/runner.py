@@ -41,6 +41,7 @@ from netsentinel.ipc.reconnect import ReconnectingFrameSource, ReconnectPolicy
 from netsentinel.pcap import PcapFileSource
 from netsentinel.pipeline import Pipeline
 from netsentinel.service.events import HealthEventRecorder
+from netsentinel.service.localnets import LocalPrefixWatcher
 from netsentinel.service.monitor import Monitor, MonitorView
 from netsentinel.service.procstats import ProcessSampler
 from netsentinel.service.snapshot import view_to_dict
@@ -147,6 +148,7 @@ class Service:
         self._stop = threading.Event()
         self.pipeline: Pipeline | None = None
         self.monitor: Monitor | None = None
+        self._localnets: LocalPrefixWatcher | None = None
         self.writer: StorageWriter | None = None
         self.purger: Purger | None = None
         self.suppress_sync: SuppressionSync | None = None
@@ -344,6 +346,9 @@ class Service:
             detect_config=cfg.detect, on_alert=on_alert,
             extra_disabled=response.health_disabled if response is not None else None, history_rows=self._load_history(), tls_rows=self._load_tls())
         self.monitor = monitor
+        if not replay and monitor.detect is not None:  # この LAN のグローバル IPv6 を「内部」に足す(取り込みを始める前に)
+            self._localnets = LocalPrefixWatcher(cfg.agent.iface, cfg.detect.home_ipv6, cfg.detect.home_nets, monitor.set_local_networks)
+            self._localnets.refresh(time.monotonic())
         recorder = HealthEventRecorder(writer.add_event) if writer is not None and st.store_events else None
         self.recorder = recorder
         persister = TrafficPersister(monitor.traffic, writer.add_traffic, st.traffic_grace_s) if writer is not None and st.store_traffic else None
@@ -458,7 +463,7 @@ class Service:
 
         ctx = ApiContext(hub=hub, repo=self.repo, active_flows=active, status=status, clock_ns=self._clock_ns,
                          recent_alerts=recent_alerts, recent_tls=recent_tls, detect_enabled=monitor.detect is not None,
-                         analysis=build_analysis(self.cfg.detect),
+                         analysis=build_analysis(self.cfg.detect, monitor.detect.home if monitor.detect is not None else None),
                          response_repo=self.response.repo if self.response is not None else None)
         api = ApiServer(self.cfg.api, ctx, self._token)
         api.start()  # bind できなければ ApiError(取り込みを始める前に失敗する)
@@ -508,6 +513,8 @@ class Service:
             with monitor.locked():
                 persister.tick(view.stats.now_ns)
         self._flush_history(monitor)
+        if self._localnets is not None:  # ISP がプレフィックスを変えることがある
+            self._localnets.refresh(time.monotonic())
 
     def _log_stats(self, view: MonitorView, writer: StorageWriter | None) -> None:
         t = view.stats.totals
