@@ -8,13 +8,18 @@
 
 上限(入力が何であっても、メモリは増えない): ホスト max_hosts、区間ごとの相手・ポートの種類 max_distinct、全体の種類の数 max_set_entries。
 超えたら数えるのをやめる(種類の数は「以上」。`HostFeatures.peers_capped`)。数えなかった量は `overflow_*` に残る。
+しきい値を持つ検知器は `require_peers()` で必要な数を伝える。相手の種類の区間ごとの上限は、それより小さくしない(1 つの区間に集中しても、
+しきい値に届く)。全体の枠 max_set_entries は広げない。足りないときは、検知の窓より古い区間の相手・ポートを先に手放す。
+窓の外へ出る前に調べ損ねないように、次の区間へ進む直前に `before_advance` を呼ぶ。
 集計は足し算と上限つきの和集合だけなので、`merge()` で別の集計(別プロセスのもの)と合わせられる(並列化の準備)。
 壊れたパケットでも例外を出さない(IP でないものは数えない)。スレッド安全ではない(呼び出し側が排他する)。
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import logging
+import math
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 from netsentinel.core.models import PacketSummary, RawFrame
@@ -22,6 +27,8 @@ from netsentinel.core.models.packet import PROTO_TCP, TCP_ACK, TCP_RST, TCP_SYN
 from netsentinel.core.models.raw_frame import Direction
 from netsentinel.detect.config import AggregateConfig
 from netsentinel.detect.netset import HomeNets, IpSet
+
+log = logging.getLogger("netsentinel.detect")
 
 NS = 1_000_000_000
 _IN = Direction.IN
@@ -70,8 +77,22 @@ class FeatureAggregator:
         self._entries = 0  # 相手・ポートの種類の延べ数(全体の上限用)
         self.overflow_hosts = 0  # ホストの上限のために数えなかったパケット
         self.overflow_entries = 0  # 種類の上限のために数えなかった相手・ポート
+        self.overflow_budget = 0  # そのうち、全体の枠(max_set_entries)が足りなかったもの(検知の見落としにつながる)
         self.stale = 0  # 古すぎて(窓の外で)捨てたパケット
         self.dirty: set[bytes] = set()  # 前回 take_dirty() してから、数字が変わったホスト(検知が、動いたホストだけを調べるため)
+        self.before_advance: Callable[[int], None] | None = None  # 次の区間へ進む直前に呼ぶ(引数は、数えた中で一番新しいパケットの時刻)
+        self._seen_ns = 0
+        self._peer_cap = self.cfg.max_distinct  # 区間ごとの、相手の種類の上限
+        self._keep = 0  # 枠が足りないときも手放さない、直近の区間の数(0 = 手放さない)
+        self._reclaimed = -1  # 最後に手放す区間を探したときの、区間の番号
+
+    def require_peers(self, threshold: int, window_s: float, *, want: int = 0) -> None:
+        """「window_s 秒ほどに、違う相手が threshold 台以上」を調べる検知器が、集計に必要な分を伝える(何度呼んでも、大きいほうに合わせる)。
+
+        区間ごとの上限は threshold 未満にしない。want(重大度の判定などで、数えられるとよい数)は、1 区間で全体の枠の 1/8 までなら数える。
+        """
+        self._peer_cap = max(self._peer_cap, threshold, min(want, self.cfg.max_set_entries // 8))
+        self._keep = max(self._keep, min(self.cfg.slots, max(1, math.ceil(window_s / self.cfg.slot_s))))
 
     # ------------------------------------------------------------------ 入力
     def on_packets(self, frames: Sequence[RawFrame], summaries: Sequence[PacketSummary]) -> None:
@@ -115,6 +136,8 @@ class FeatureAggregator:
     def _count(self, host: bytes, s: PacketSummary, out: bool, peer: bytes | None, external: bool) -> None:
         idx = s.ts_ns // self._slot_ns
         if idx > self._head:
+            if self.before_advance is not None and self.dirty:
+                self.before_advance(self._seen_ns)  # まだ調べていない分が、窓の外へ出る前に
             self._advance(idx)
         elif idx <= self._head - self.cfg.slots:
             self.stale += 1
@@ -130,6 +153,8 @@ class FeatureAggregator:
         if slot is None:
             slot = slots[idx] = _Slot()
         self.dirty.add(host)
+        if s.ts_ns > self._seen_ns:  # noqa: PLR1730 - 1 パケットごとに通るので、max() は呼ばない
+            self._seen_ns = s.ts_ns
         tot = self._tot[host]
         if out:
             slot.bytes_out += s.wire_len
@@ -142,7 +167,7 @@ class FeatureAggregator:
                     slot.attempts += 1
             if peer is not None:
                 if peer not in slot.peers:
-                    if len(slot.peers) < self.cfg.max_distinct and self._entries < self.cfg.max_set_entries:
+                    if len(slot.peers) < self._peer_cap and self._has_room():
                         slot.peers.add(peer)
                         self._entries += 1
                         tot[2] += 1
@@ -150,7 +175,7 @@ class FeatureAggregator:
                         slot.peers_capped = True
                         self.overflow_entries += 1
             if s.dport and s.dport not in slot.ports:
-                if len(slot.ports) < self.cfg.max_distinct and self._entries < self.cfg.max_set_entries:
+                if len(slot.ports) < self.cfg.max_distinct and self._has_room():
                     slot.ports.add(s.dport)
                     self._entries += 1
                 else:
@@ -164,6 +189,37 @@ class FeatureAggregator:
             if s.proto == PROTO_TCP and s.tcp_flags & TCP_RST:
                 slot.fails += 1
                 tot[1] += 1
+
+    def _has_room(self) -> bool:
+        """全体の枠に、あと 1 つ入るか。足りなければ、検知の窓より古い区間の相手・ポートを手放してみる(区間が進むごとに 1 回だけ)。"""
+        if self._entries < self.cfg.max_set_entries:
+            return True
+        if self._keep and self._reclaimed != self._head:
+            self._reclaimed = self._head
+            self._reclaim(self._head - self._keep + 1)
+            if self._entries < self.cfg.max_set_entries:
+                return True
+        self.overflow_budget += 1
+        if self.overflow_budget == 1:
+            log.warning("集計の枠(max_set_entries=%d)がいっぱいで、新しい相手・ポートを数えられません。大量接続などを見落とす可能性があります。"
+                        "通信量を確認するか、[detect.aggregate] max_set_entries を増やしてください(この警告は 1 回だけです)", self.cfg.max_set_entries)
+        return False
+
+    def _reclaim(self, oldest_kept: int) -> None:
+        """oldest_kept より古い区間の、相手・ポートの中身を手放す(通信量などの数字は残す。手放した区間は「以上」になる)。"""
+        for host, slots in self._hosts.items():
+            for i, sl in slots.items():
+                if i >= oldest_kept:
+                    continue
+                if sl.peers:
+                    self._entries -= len(sl.peers)
+                    self._tot[host][2] -= len(sl.peers)
+                    sl.peers = set()
+                    sl.peers_capped = True
+                if sl.ports:
+                    self._entries -= len(sl.ports)
+                    sl.ports = set()
+                    sl.ports_capped = True
 
     def _advance(self, idx: int) -> None:
         """新しい区間に進んだ: 窓の外に出た区間を捨て、空になったホストも捨てる(ホストの数の上限を、使われていない分が塞がない)。"""
@@ -266,9 +322,9 @@ class FeatureAggregator:
                 sl.peers_capped |= o.peers_capped
                 sl.ports_capped |= o.ports_capped
                 for peer in o.peers:
-                    self._merge_one(sl.peers, peer, sl, "peers_capped")
+                    self._merge_one(sl.peers, peer, sl, "peers_capped", self._peer_cap)
                 for port in o.ports:
-                    self._merge_one(sl.ports, port, sl, "ports_capped")
+                    self._merge_one(sl.ports, port, sl, "ports_capped", self.cfg.max_distinct)
         for host in list(other._hosts):  # noqa: SLF001
             if host in self._hosts:
                 self._retotal(host)
@@ -277,10 +333,10 @@ class FeatureAggregator:
         sl = self._hosts[host].values()
         self._tot[host] = [sum(x.ext_out for x in sl), sum(x.fails for x in sl), sum(len(x.peers) for x in sl)]
 
-    def _merge_one(self, into: set, item: object, sl: _Slot, flag: str) -> None:
+    def _merge_one(self, into: set, item: object, sl: _Slot, flag: str, cap: int) -> None:
         if item in into:
             return
-        if len(into) < self.cfg.max_distinct and self._entries < self.cfg.max_set_entries:
+        if len(into) < cap and self._entries < self.cfg.max_set_entries:
             into.add(item)
             self._entries += 1
         else:

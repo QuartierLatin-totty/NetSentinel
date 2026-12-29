@@ -16,6 +16,8 @@ from netsentinel.detect.base import DetectContext, Detector, Emit, confidence_fo
 from netsentinel.detect.config import FanoutConfig
 from netsentinel.detect.netset import ip_text
 
+_HIGH_FACTOR = 3  # しきい値の何倍から重大度を HIGH にするか
+
 
 class FanoutDetector(Detector):
     name = "fanout"
@@ -26,6 +28,8 @@ class FanoutDetector(Detector):
         super().__init__(emit, ctx)
         self.cfg = cfg
         self.cooldown_s = cfg.cooldown_s
+        if ctx.features is not None:  # 集計の上限が、しきい値より小さくならないようにする
+            ctx.features.require_peers(cfg.min_peers, cfg.window_s, want=cfg.min_peers * _HIGH_FACTOR)
 
     def on_features(self, features: FeatureAggregator, hosts: Collection[bytes], now_ns: int) -> None:
         cfg = self.cfg
@@ -43,7 +47,7 @@ class FanoutDetector(Detector):
             n = f.peers
             at_least = "以上" if f.peers_capped else ""
             self._emit(Alert(
-                now_ns, self.name, "many_peers", Severity.MEDIUM if n < cfg.min_peers * 3 else Severity.HIGH, ip_text(host), "",
+                now_ns, self.name, "many_peers", Severity.MEDIUM if n < cfg.min_peers * _HIGH_FACTOR else Severity.HIGH, ip_text(host), "",
                 f"{ip_text(host)} が、約 {f.window_s} 秒に {n} 台{at_least}の違う外部アドレスと通信しました: 感染・探索・P2P などの可能性",
                 {"peers": n, "window_s": f.window_s, "threshold": cfg.min_peers,
                  **evidence(observed=n, threshold=cfg.min_peers, unit="台", window_s=f.window_s,

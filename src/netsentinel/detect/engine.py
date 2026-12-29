@@ -172,6 +172,8 @@ class DetectionEngine:
         self._evt = [d for d in self._dets if d.wants_events]
         self._tls = [d for d in self._dets if d.wants_tls]
         self._feat = [d for d in self._dets if d.wants_features]
+        if self.features is not None and self._feat:
+            self.features.before_advance = self._check_features
         self._hist = [d for d in self._dets if d.wants_history]
         self._flow = [d for d in self._dets if d.wants_flows]
         self._closed = False
@@ -299,7 +301,7 @@ class DetectionEngine:
                 self._guard(self._hist_feed, self.history.on_tls, events)  # type: ignore[arg-type]
 
     def _check_features(self, now_ns: int) -> None:
-        """数字が変わったホストの集計を、特徴を使う検知器に調べさせる(約 1 秒ごと)。"""
+        """数字が変わったホストの集計を、特徴を使う検知器に調べさせる(eval_interval_s ごと・次の区間へ進む直前・終了時)。"""
         assert self.features is not None
         hosts = self.features.take_dirty()
         if hosts:
@@ -366,6 +368,11 @@ class DetectionEngine:
 
     def tick(self, now_ns: int) -> None:
         self._now = max(self._now, now_ns)
+        if self.features is not None and self.features.dirty:  # 通信が止まると on_packets が呼ばれないので、残りはここで調べる
+            sec = now_ns // _NS
+            if sec >= self._feat_sec + self.cfg.aggregate.eval_interval_s:
+                self._feat_sec = sec
+                self._check_features(self._last_ts)
         for d in self._dets:
             self._guard(d, d.tick, now_ns)
         with self._lock:  # cooldown を十分に過ぎた記録を捨てる(メモリの上限の補助)

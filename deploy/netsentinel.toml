@@ -183,13 +183,13 @@ max_reported = 4096
 slot_s = 10                   # 区間の幅(秒)
 slots = 60                    # 覚える区間の数(10 秒 × 60 = 10 分)
 max_hosts = 1024              # 追うホストの上限
-max_distinct = 256            # 1 つの区間で数える、相手・ポートの種類の上限
-max_set_entries = 50000       # 全体で覚える、相手・ポートの種類の上限
+max_distinct = 256            # 1 つの区間で数える、相手・ポートの種類の上限(相手は fanout の min_peers に合わせて自動で広がる)
+max_set_entries = 50000       # 全体で覚える、相手・ポートの種類の上限(メモリの上限。fanout の min_peers の 2 倍以上が必要)
 eval_interval_s = 5           # 検知が集計を調べる間隔(秒)。短いほど早く気づくが、CPU を使う
 
 [detect.fanout]               # 外部への大量接続: 1 台が、window_s 秒ほどに min_peers 台以上の違う外部アドレスと通信(成功した通信も数える)
 enabled = true
-window_s = 60.0
+window_s = 60.0               # [detect.aggregate] の slot_s × slots(10 分)以下
 min_peers = 300               # ブラウザや P2P でも増える。家庭の LAN で普通は届かない数
 cooldown_s = 600.0
 

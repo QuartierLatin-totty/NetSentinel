@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 from dataclasses import dataclass, field
 
 
@@ -28,6 +29,8 @@ class AggregateConfig:
 
     1 ホストあたりの最大: slots × slot_s 秒ぶんを覚える。相手・ポートの種類は、1 つの区間で max_distinct まで、全体で max_set_entries 個まで
     (超えたら数えるのをやめ、「以上」として扱う)。ホストは max_hosts まで(超えた分は数えない)。
+    fanout が有効なとき、区間ごとの**相手**の上限は min_peers(重大度の判定のため、全体の枠の 1/8 までは min_peers の 3 倍)まで自動で
+    広がる。メモリの上限は max_set_entries で決まり、変わらない。
     """
 
     slot_s: int = 10
@@ -48,7 +51,7 @@ class FanoutConfig:
 
     port_scan の横方向は「応答の無い短い接続」だけを数える。こちらは、応答があった通信も含めた、相手の数そのもの。
     ブラウザの閲覧や P2P(BitTorrent など)でも多くなるので、既定は家庭の LAN で普通は届かない数にしてある。
-    窓は 10 秒の区間の数に切り上げる(window_s = 60 なら 6 区間 = 50〜60 秒)。
+    窓は 10 秒の区間の数に切り上げる(window_s = 60 なら 6 区間 = 50〜60 秒)。集計を覚えている時間(slot_s × slots)より長くは指定できない。
     """
 
     enabled: bool = True
@@ -551,3 +554,11 @@ class DetectConfig:
             raise ValueError("[detect.baseline] は「初めて」の記録を使います。[detect.history] enabled = false なら、[detect.baseline] も enabled = false にしてください")
         if self.ja4.enabled and not self.tls.enabled:
             raise ValueError("[detect.ja4] は TLS の抽出を使います。[detect.tls] enabled = false なら、[detect.ja4] も enabled = false にしてください")
+        if self.fanout.enabled:  # 設定のままでは決して(または一部を)数えられない値は、黙って見落とさず、起動時に知らせる
+            agg = self.aggregate
+            if self.fanout.min_peers > agg.max_set_entries // 2:
+                raise ValueError(f"[detect.fanout] min_peers = {self.fanout.min_peers} は、集計の枠では数えられません。"
+                                 f"[detect.aggregate] max_set_entries(いま {agg.max_set_entries})を min_peers の 2 倍以上にしてください")
+            if math.ceil(self.fanout.window_s / agg.slot_s) > agg.slots:
+                raise ValueError(f"[detect.fanout] window_s = {self.fanout.window_s:g} が、集計を覚えている時間"
+                                 f"([detect.aggregate] slot_s × slots = {agg.slot_s * agg.slots} 秒)を超えています")
