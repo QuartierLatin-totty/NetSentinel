@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 
 from netsentinel.core.models import Counters
@@ -255,3 +256,7 @@ MIGRATION_TABLE = """CREATE TABLE IF NOT EXISTS schema_migrations (
     checksum TEXT NOT NULL,
     applied_ns BIGINT NOT NULL
 )"""
+
+
+# このプログラムが作るテーブル(名前は固定。容量の計算と、テストの後片付けに使う)
+TABLES = ("schema_migrations", *(m[1] for mig in MIGRATIONS for s in mig.statements(SQLITE) if (m := re.match(r"\s*CREATE TABLE (\w+)", s))))

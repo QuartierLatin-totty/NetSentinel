@@ -40,6 +40,8 @@ class HealthSample:
     storage_enabled: bool = False  # DB への保存を使っている
     storage_down: bool = False  # 保存が失敗していて、再試行を待っている
     storage_lost: int = 0  # 保存されずに失われた行の累計(キュー溢れ・拒否・終了時)
+    storage_low_disk_mb: int | None = None  # DB を置いたディスクの空きが少ないときの、残り MB。足りていれば None
+    storage_over_limit: bool = False  # 古いデータを消しても、容量の上限に収まらない
     blind_inputs: int = 0  # 検知器が、キャプチャの切り詰め(snaplen)で読めなかった入力の累計
     tls_truncated: int = 0  # キャプチャ(snaplen)で切れていて読み切れなかった TLS の ClientHello の累計
     tls_missed: int = 0  # 分割の続きが来ない・上限超過などで読み切れなかった TLS の ClientHello の累計
@@ -115,6 +117,12 @@ class HealthMonitor:
             issues.append(HealthIssue(W, "storage_down", "DB に保存できていません(再試行中)。画面の統計は影響を受けませんが、記録が溜まり続けると失われます"))
         if d_storage_lost > 0:
             issues.append(HealthIssue(W, "storage_lost", f"直近 {cfg.window_s:g} 秒に、{d_storage_lost} 件の記録を DB に保存できず失いました"))
+        if sample.storage_enabled and sample.storage_low_disk_mb is not None:
+            issues.append(HealthIssue(W, "storage_low_disk", (
+                f"DB を置いたディスクの空きが少なくなっています(残り {sample.storage_low_disk_mb} MB)。空きが無くなると記録できません")))
+        if sample.storage_enabled and sample.storage_over_limit:
+            issues.append(HealthIssue(W, "storage_over_limit", (
+                "古いデータを消しても、DB が容量の上限に収まりません([storage.retention] max_size_mb を大きくしてください)")))
         if d_blind > 0:
             issues.append(HealthIssue(W, "truncated_input", (
                 f"直近 {cfg.window_s:g} 秒に、キャプチャで切れていて読めなかった DNS が {d_blind} 件あります。"

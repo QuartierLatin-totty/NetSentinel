@@ -44,7 +44,7 @@ sudo /opt/netsentinel/venv/bin/python -m netsentinel.agent --allow eth0 --allow-
 これは手動で動かす確認で、agent は sudo(root)で動く。3 の設定ファイル(`[agent] users` 入り)を置いたあとは、`netsentinel run` がそれを読み、
 root の agent を信用しない。手動の確認は 3 より先に行う。
 
-保存(再起動をまたぐ「初めて」の記録・アラート・フロー)を使うなら、設定ファイルに保存先だけ書く(既定の保存先は SQLite):
+保存(再起動をまたぐ「初めて」の記録・アラート・フロー)を使うなら、設定ファイルに保存先だけ書く(同梱の設定ファイルは SQLite にしてある):
 
 ```toml
 # /etc/netsentinel/netsentinel.toml(変えたい行だけ書けばよい。他は既定値)
@@ -80,7 +80,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now netsentinel-agent netsentinel
 ```
 
-保存先の既定は `none`(何も残らない)。残すなら `/etc/netsentinel/netsentinel.toml` の `[storage] backend` を `"sqlite"` にする。
+同梱の設定ファイルは、SQLite(`/var/lib/netsentinel/netsentinel.db`)に保存する。上限は 2 GB、宛先の名前を含む記録は 30 日、アラートは 90 日。
+LAN のほかの人の通信も記録されうるので、期間・容量の変え方と、保存しない設定(`backend = "none"`)を **`docs/storage.md`** で確かめること。
+以前の版から更新するときは、`docs/storage.md` の 5 を先に読む(古いデータが消えることがある)。
 
 ### 3.1 接続の許可設定
 

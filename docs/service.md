@@ -31,7 +31,9 @@ netsentinel db flows   -c netsentinel.toml --since 2h --addr 10.0.0.5 --port 443
 netsentinel db traffic -c netsentinel.toml --since 1d
 netsentinel db events  -c netsentinel.toml --since 7d      # いつ「見えていなかった」か
 netsentinel db alerts  -c netsentinel.toml --since 7d      # 検知のアラート(--detector --min-severity --addr --json)
-netsentinel db purge   -c netsentinel.toml                 # 保存期間の削除を、いま実行
+netsentinel db purge   -c netsentinel.toml                 # 保存期間と容量の上限の削除を、いま実行
+netsentinel db backup  -c netsentinel.toml copy.db         # SQLite の写し(動かしたままでよい。docs/storage.md)
+netsentinel db compact -c netsentinel.toml                 # SQLite のファイルを作り直して小さくする(サービスを止めてから)
 netsentinel live -i eth0 -c netsentinel.toml               # 端末表示も [flow] [stats] [health] を共有
 ```
 
@@ -40,7 +42,7 @@ netsentinel live -i eth0 -c netsentinel.toml               # 端末表示も [fl
 | 終了コード | 意味 |
 |---|---|
 | 0 | 正常(停止要求 / 入力が尽きた) |
-| 1 | 実行中の失敗(agent に再接続を諦めた、保存先の一時的な失敗など。再起動で直るかもしれない) |
+| 1 | 実行中の失敗(agent に再接続を諦めた、保存先の一時的な失敗、`--pcap` の取り込みで保存できなかった記録があるなど。再起動で直るかもしれない) |
 | 2 | 使い方の誤り(引数・時刻の書式) |
 | 78 | 設定の誤り(未知のキー、範囲外の値、DSN の権限、新しすぎる DB スキーマ、agent に拒否された)。`RestartPreventExitStatus=78` |
 
@@ -162,14 +164,14 @@ journalctl -u netsentinel -f
 pip install 'psycopg[binary]'          # core の標準ライブラリだけの方針の例外。PostgreSQL を使うときだけ
 export NETSENTINEL_DSN='postgresql://netsentinel:...@127.0.0.1/netsentinel'   # または [storage] dsn_file(0600)
 ```
-`[storage] backend = "postgres"`。スキーマの作成・更新ができる権限が要る(権限を分けたい場合は、管理者が `netsentinel db migrate` を済ませておく)。
+`[storage] backend = "postgres"`(任意。標準は SQLite。保存先・容量の上限・バックアップ・更新の手順は **`docs/storage.md`**)。スキーマの作成・更新ができる権限が要る(権限を分けたい場合は、管理者が `netsentinel db migrate` を済ませておく)。
 
-**実 DB のテスト**は、この開発環境に PostgreSQL が無いため、**利用者の環境で実行**する:
+**実 DB のテスト**(開発環境の PostgreSQL 16 で確認済み。自分の環境の版でも実行できる):
 ```bash
 export NETSENTINEL_TEST_PG_DSN='postgresql://user:pw@127.0.0.1/netsentinel_test'   # ★テスト専用の DB。テストは中のテーブルを DROP する
-python -m pytest tests/unit/test_storage_contract.py tests/unit/test_storage_sql.py
+python -m pytest tests/unit/test_storage_*.py
 ```
-未設定なら skip(契約テスト 30 件)。ここで検証済みなのは、**同じ SQL 層を通る SQLite での全契約テスト**・PostgreSQL 向け SQL の文面(`%s` 変換、advisory lock、`ON CONFLICT`、RETURNING)の静的検査・接続断からの復帰(ドライバを模した偽物による)まで。PostgreSQL 固有の挙動(型、`rowcount`、`GENERATED ... IDENTITY`、権限)は実 DB で初めて確認される。
+未設定なら、PostgreSQL の分は skip される。
 
 ## 検証
 
@@ -218,4 +220,4 @@ nftables を触るのは、別プロセスの **responder**(CAP_NET_ADMIN だけ
 - grace を過ぎて届いたパケットは、DB の通信量には入らない(メモリ上の統計には入る)。
 - 設定の再読み込み(SIGHUP)は未対応。変更したら再起動する。
 - `db status` の件数は `COUNT(*)`(フローが数百万行になると PostgreSQL では遅い。必要になったら概算に変える)。
-- 保存するのはフローと分ごとの通信量・健全性イベントだけ。**ペイロードは保存しない**(設計の既定)。
+- **ペイロードは保存しない**(設計の既定)。何を保存するかは `docs/storage.md` の 2。

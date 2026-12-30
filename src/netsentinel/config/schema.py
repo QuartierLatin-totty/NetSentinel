@@ -87,22 +87,30 @@ class LoggingSection:
 
 @dataclass(frozen=True, slots=True)
 class RetentionSection:
-    """保存期間(日)。これより古いものを定期的に削除する。0 = 削除しない。"""
+    """保存期間(日)と容量の上限。期間より古いものを定期的に削除し、容量の上限に近づいたら古いものから削除する。0 = 削除しない。"""
 
     flows_days: float = 30.0
     traffic_days: float = 365.0  # 1 分バケット(小さいので長く持てる)
     events_days: float = 180.0  # 健全性イベント(「いつ見えていなかったか」の記録)
-    alerts_days: float = 365.0  # 検知のアラート(件数が少なく、あとから見返す価値が高い)
+    alerts_days: float = 90.0  # 検知のアラート(LAN のほかの人の通信先が含まれうるので、長くは持たない)
     response_days: float = 365.0  # 対応(遮断)の記録と監査
-    history_days: float = 90.0  # 「初めて」の記録と、ホストごとの 1 時間の要約(基準線の材料)
+    history_days: float = 30.0  # 「初めて」の記録と、ホストごとの 1 時間の要約(基準線の材料)。宛先の名前(SNI・ドメイン)を含む
+    max_size_mb: int = 2048  # 保存するデータの上限(MB)。DB の種類に依らない。0 = 上限なし
+    min_free_mb: int = 512  # DB を置いたディスクの空きがこれを切ったら警告(SQLite のみ)。0 = 調べない
 
     def __post_init__(self) -> None:
         if min(self.flows_days, self.traffic_days, self.events_days, self.alerts_days, self.response_days, self.history_days) < 0:
             raise ValueError("保存期間は 0 以上にしてください(0 = 削除しない)")
+        if self.max_size_mb != 0 and self.max_size_mb < 64:
+            raise ValueError("max_size_mb は 0(上限なし)か 64 以上にしてください")
+        if self.min_free_mb < 0:
+            raise ValueError("min_free_mb は 0 以上にしてください(0 = 調べない)")
 
 
 @dataclass(frozen=True, slots=True)
 class StorageSection:
+    # 出荷時の設定ファイル(config init・deploy/netsentinel.toml)は sqlite。設定ファイルなしの起動は、保存しない
+    # (/var/lib/netsentinel の権限が無いユーザーでも、すぐ動かして確かめられるように)
     backend: str = "none"  # none | memory | sqlite | postgres
     path: str = "/var/lib/netsentinel/netsentinel.db"  # sqlite のファイル
     dsn_env: str = "NETSENTINEL_DSN"  # postgres の接続文字列を入れておく環境変数

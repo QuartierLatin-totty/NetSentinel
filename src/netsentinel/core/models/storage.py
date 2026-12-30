@@ -64,6 +64,15 @@ PURGE_KINDS = ("flows", "traffic", "events", "alerts", "response", "history", "r
 
 
 @dataclass(frozen=True, slots=True)
+class StorageUsage:
+    """保存先が使っている量(容量の方針が使う。DB の種類に依存しない)。"""
+
+    used_bytes: int = 0  # データが占めている量(消せば減る)
+    allocated_bytes: int = 0  # DB がディスクに確保している量(消しても減らないことがある)
+    free_disk_bytes: int | None = None  # DB を置いたディスクの空き。分からなければ None
+
+
+@dataclass(frozen=True, slots=True)
 class StorageCounts:
     runs: int = 0
     flows: int = 0

@@ -625,8 +625,8 @@ DAY = 86_400 * NS
 def test_cutoffs_and_zero_means_keep_forever() -> None:
     now = 1000 * DAY
     c = cutoffs(RetentionPolicy(flows_days=30, traffic_days=365, events_days=180), now)
-    assert c == {"flows": now - 30 * DAY, "traffic": now - 365 * DAY, "events": now - 180 * DAY, "alerts": now - 365 * DAY, "response": now - 365 * DAY,
-                 "history": now - 90 * DAY, "runs": now - 180 * DAY}
+    assert c == {"flows": now - 30 * DAY, "traffic": now - 365 * DAY, "events": now - 180 * DAY, "alerts": now - 90 * DAY, "response": now - 365 * DAY,
+                 "history": now - 30 * DAY, "runs": now - 180 * DAY}
     c = cutoffs(RetentionPolicy(flows_days=0, traffic_days=7, events_days=10), now)
     assert c["flows"] is None and c["runs"] is None and c["traffic"] == now - 7 * DAY
     assert cutoffs(RetentionPolicy(0, 0, 0, 0, 0, 0), now) == dict.fromkeys(("flows", "traffic", "events", "alerts", "response", "history", "runs"))

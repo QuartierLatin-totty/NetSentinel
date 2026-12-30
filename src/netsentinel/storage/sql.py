@@ -12,6 +12,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -42,11 +43,12 @@ from netsentinel.core.models import (
     TlsRow,
     Severity,
     StorageCounts,
+    StorageUsage,
     TcpState,
     TrafficPoint,
     TrafficRow,
 )
-from netsentinel.storage.memory import UPDATABLE_FIELDS, check_update_fields, dump_details, legal_from
+from netsentinel.storage.memory import UPDATABLE_FIELDS, check_update_fields, clean_text, dump_details, legal_from
 from netsentinel.storage.schema import (
     COUNTER_COLUMNS,
     LATEST_VERSION,
@@ -54,10 +56,16 @@ from netsentinel.storage.schema import (
     MIGRATIONS,
     POSTGRES,
     SQLITE,
+    TABLES,
     Dialect,
 )
 
 _NS = 1_000_000_000
+_SLACK_MAX = 64 * 1024 * 1024  # 上限(max_bytes)の内側に残す余裕(WAL と、満杯のときに削除するための場所)
+_PG_ROW_OVERHEAD = 4  # 行ポインタ
+_PG_INDEX_ENTRY = 24  # 索引 1 本あたり、1 行のおおよその大きさ
+_PG_SAMPLE = 1000  # 1 行の大きさを測る行数
+_NO_PAGE_LIMIT = 4294967294  # SQLite の max_page_count の最大値(制限なし)
 _ADVISORY_KEY = 0x4E535F4D49  # "NS_MI": migrate の同時実行を防ぐ PostgreSQL の advisory lock
 _SQLITE_RETRYABLE = {5, 6, 10, 13, 14}  # BUSY, LOCKED, IOERR, FULL, CANTOPEN(基本コード)
 
@@ -90,9 +98,28 @@ class Connector(Protocol):
 class SqliteConnector:
     dialect = SQLITE
 
-    def __init__(self, path: str | Path, *, busy_timeout_ms: int = 5000) -> None:
+    def __init__(self, path: str | Path, *, busy_timeout_ms: int = 5000, max_bytes: int = 0) -> None:
         self._path = str(path)
         self._busy_ms = busy_timeout_ms
+        self.max_bytes = max_bytes  # 0 = 上限なし
+        self.slack_bytes = min(_SLACK_MAX, max_bytes // 16)
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def unlimit_pages(self, conn: sqlite3.Connection) -> None:
+        conn.execute(f"PRAGMA max_page_count = {_NO_PAGE_LIMIT}")
+
+    def limit_pages(self, conn: sqlite3.Connection, *, headroom: bool = False) -> None:
+        """DB のファイルが上限より大きくならないようにする(容量管理が間に合わないときの、最後の歯止め)。
+        headroom=True は削除のとき: 削除にも少しの空きが要るので、余裕の分まで認める。
+        すでに上限より大きい DB では、SQLite が「いまの大きさ」に丸める(それ以上は増えない)。"""
+        if not self.max_bytes:
+            return
+        page = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        size = self.max_bytes if headroom else self.max_bytes - self.slack_bytes
+        conn.execute(f"PRAGMA max_page_count = {max(size // page, 1)}")
 
     def describe(self) -> str:
         return f"sqlite:{self._path}"
@@ -102,7 +129,8 @@ class SqliteConnector:
         if path != ":memory:":
             parent = Path(path).parent
             if not parent.is_dir():
-                raise StorageError(f"DB の置き場所がありません: {parent}")
+                raise StorageError(f"DB の置き場所がありません: {parent}(ディレクトリを作るか、[storage] path を変えてください。"
+                                   "保存しないなら backend = \"none\")")
             try:  # 他のユーザーに読ませない(0600)。すでにあれば、そのまま使う
                 os.close(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
             except OSError as exc:
@@ -111,9 +139,17 @@ class SqliteConnector:
             conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=self._busy_ms / 1000)
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute(f"PRAGMA busy_timeout = {int(self._busy_ms)}")
+            # 作ったばかりの DB だけに効く(テーブルを作る前・WAL にする前)。消した分を、少しずつディスクに返せる形にする
+            if conn.execute("PRAGMA page_count").fetchone()[0] == 0:
+                conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
             if path != ":memory:":
                 self._enable_wal(conn)
                 conn.execute("PRAGMA synchronous = NORMAL")
+            if self.max_bytes:
+                page = int(conn.execute("PRAGMA page_size").fetchone()[0])
+                conn.execute(f"PRAGMA journal_size_limit = {self.slack_bytes}")
+                conn.execute(f"PRAGMA wal_autocheckpoint = {min(1000, max(self.slack_bytes // page, 32))}")
+                self.limit_pages(conn)
         except sqlite3.Error as exc:
             raise StorageError(f"SQLite を開けません: {exc}", retryable=_sqlite_retryable(exc)) from exc
         return conn
@@ -167,6 +203,13 @@ def _sqlite_retryable(exc: BaseException) -> bool:
         return (code & 0xFF) in _SQLITE_RETRYABLE
     text = str(exc).lower()
     return any(w in text for w in ("locked", "busy", "disk", "full", "i/o"))
+
+
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
 
 
 def _retryable(exc: BaseException) -> bool:
@@ -232,8 +275,11 @@ class SqlRepository:
             self._drop_connection()
 
     def _exec(self, cur: Any, sql: str, params: Sequence[Any] = ()) -> Any:
-        cur.execute(self._dialect.convert(sql), tuple(params))
+        cur.execute(self._dialect.convert(sql), tuple(clean_text(p) for p in params))
         return cur
+
+    def _many(self, cur: Any, sql: str, rows: Sequence[Sequence[Any]]) -> None:
+        cur.executemany(self._dialect.convert(sql), [tuple(clean_text(v) for v in row) for row in rows])
 
     # ---------------------------------------------------------------- スキーマ
     def _table_exists(self, cur: Any, name: str) -> bool:
@@ -282,7 +328,17 @@ class SqlRepository:
                 done.append(m.version)
             return done
 
-        return list(self._run(work))
+        # スキーマの更新は、上限の歯止めの外で行う: すでに上限より大きい DB で表を作れないと、削除(容量管理)もできないまま止まる
+        with self._lock:
+            c = self._connector
+            limited = isinstance(c, SqliteConnector) and bool(c.max_bytes) and not self._closed
+            if limited:
+                self._outside_transaction(c.unlimit_pages)  # type: ignore[union-attr]
+            try:
+                return list(self._run(work))
+            finally:
+                if limited:
+                    self._outside_transaction(c.limit_pages)  # type: ignore[union-attr]
 
     # ---------------------------------------------------------------- run
     def start_run(self, started_ns: int, iface: str = "", meta: dict | None = None) -> int:
@@ -336,7 +392,7 @@ class SqlRepository:
         data = [(r.start_s, *r.counters) for r in rows]
 
         def work(cur: Any) -> int:
-            cur.executemany(self._dialect.convert(_TRAFFIC_UPSERT), data)
+            self._many(cur, _TRAFFIC_UPSERT, data)
             return len(data)
 
         return int(self._run(work))
@@ -347,7 +403,7 @@ class SqlRepository:
         data = [(run_id, e.ts_ns, int(e.level), e.code, e.message) for e in events]
 
         def work(cur: Any) -> int:
-            cur.executemany(self._dialect.convert("INSERT INTO health_events (run_id, ts_ns, level, code, message) VALUES (?, ?, ?, ?, ?)"), data)
+            self._many(cur, "INSERT INTO health_events (run_id, ts_ns, level, code, message) VALUES (?, ?, ?, ?, ?)", data)
             return len(data)
 
         return int(self._run(work))
@@ -359,8 +415,8 @@ class SqlRepository:
                 for a in alerts]
 
         def work(cur: Any) -> int:
-            cur.executemany(self._dialect.convert("INSERT INTO alerts (run_id, ts_ns, detector, kind, severity, src, dst, message, details, confidence, subject) "
-                                                  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"), data)
+            self._many(cur, "INSERT INTO alerts (run_id, ts_ns, detector, kind, severity, src, dst, message, details, confidence, subject) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", data)
             return len(data)
 
         return int(self._run(work))
@@ -376,7 +432,7 @@ class SqlRepository:
                "last_ns = CASE WHEN excluded.last_ns > seen_entries.last_ns THEN excluded.last_ns ELSE seen_entries.last_ns END")
 
         def work(cur: Any) -> int:
-            cur.executemany(self._dialect.convert(sql), data)
+            self._many(cur, sql, data)
             return len(data)
 
         return int(self._run(work))
@@ -417,7 +473,7 @@ class SqlRepository:
                "cnt = CASE WHEN excluded.cnt > tls_seen.cnt THEN excluded.cnt ELSE tls_seen.cnt END")
 
         def work(cur: Any) -> int:
-            cur.executemany(self._dialect.convert(sql), data)
+            self._many(cur, sql, data)
             return len(data)
 
         return int(self._run(work))
@@ -447,7 +503,7 @@ class SqlRepository:
                "peers = CASE WHEN excluded.peers > host_hours.peers THEN excluded.peers ELSE host_hours.peers END")
 
         def work(cur: Any) -> int:
-            cur.executemany(self._dialect.convert(sql), data)
+            self._many(cur, sql, data)
             return len(data)
 
         return int(self._run(work))
@@ -608,6 +664,7 @@ class SqlRepository:
             where.append("kind = ?")
             params.append(kind)
         if text:
+            text = clean_text(text)
             pat = "%" + ascii_lower(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             where.append("(LOWER(message) LIKE ? ESCAPE '\\' OR LOWER(subject) LIKE ? ESCAPE '\\')")
             params += [pat, pat]
@@ -665,6 +722,23 @@ class SqlRepository:
 
     # ---------------------------------------------------------------- 保存期間
     def purge_batch(self, kind: str, cutoff_ns: int, limit: int) -> int:
+        with self._lock:
+            self._set_headroom(True)
+            try:
+                return self._purge_batch(kind, cutoff_ns, limit)
+            finally:
+                self._set_headroom(False)
+
+    def _set_headroom(self, on: bool) -> None:
+        c = self._connector
+        if not isinstance(c, SqliteConnector) or not c.max_bytes or self._closed:
+            return
+        try:
+            c.limit_pages(self._connection(), headroom=on)
+        except sqlite3.Error as exc:
+            raise StorageError(f"{c.describe()}: {_safe_message(exc)}", retryable=_sqlite_retryable(exc)) from exc
+
+    def _purge_batch(self, kind: str, cutoff_ns: int, limit: int) -> int:
         if kind not in PURGE_KINDS:
             raise ValueError(f"kind は {PURGE_KINDS} のいずれか: {kind!r}")
         if limit < 1:
@@ -710,6 +784,139 @@ class SqlRepository:
             return n
 
         return int(self._run(work))
+
+    # ---------------------------------------------------------------- 容量(DB ごとの違いは、この節に閉じ込める)
+    def _pg_usage(self) -> StorageUsage:
+        """PostgreSQL: DELETE してもファイルはすぐに縮まない(autovacuum が再利用する)ので、「生きている行数 × 1 行の大きさ」で見積もる。"""
+        def flush(cur: Any) -> bool:
+            row = cur.execute("SELECT current_setting('server_version_num')::int >= 150000 AND current_setting('track_counts') = 'on'").fetchone()
+            if row[0]:
+                cur.execute("SELECT pg_stat_force_next_flush()")  # このトランザクションの終わりに、行数の統計を反映させる
+            return bool(row[0])
+
+        with self._lock:
+            have_stats = bool(self._run(flush, write=False))
+
+            def work(cur: Any) -> StorageUsage:
+                used = allocated = 0
+                for table in TABLES:  # table は固定の名前だけ
+                    if not self._table_exists(cur, table):
+                        continue
+                    size, indexes = self._exec(cur, "SELECT pg_total_relation_size(to_regclass(?)), "
+                                                    "(SELECT COUNT(*) FROM pg_index WHERE indrelid = to_regclass(?))", (table, table)).fetchone()
+                    allocated += int(size)
+                    if have_stats:
+                        row = self._exec(cur, "SELECT n_live_tup FROM pg_stat_user_tables WHERE relid = to_regclass(?)", (table,)).fetchone()
+                        live = int(row[0]) if row else 0
+                    else:
+                        live = int(self._exec(cur, f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                    if live <= 0:
+                        continue
+                    width = self._exec(cur, f"SELECT AVG(pg_column_size(s.*)) FROM (SELECT * FROM {table} LIMIT {_PG_SAMPLE}) s").fetchone()[0]
+                    used += live * (int(width or 0) + _PG_ROW_OVERHEAD + _PG_INDEX_ENTRY * int(indexes))
+                return StorageUsage(used, allocated, None)  # DB は別の機械かもしれないので、空き容量は分からない
+
+            return self._run(work, write=False)  # type: ignore[no-any-return]
+
+    def usage(self) -> StorageUsage:
+        c = self._connector
+        if not isinstance(c, SqliteConnector):
+            return self._pg_usage()
+
+        def work(cur: Any) -> tuple[int, int, int]:
+            return tuple(int(cur.execute(f"PRAGMA {n}").fetchone()[0]) for n in ("page_size", "page_count", "freelist_count"))  # type: ignore[return-value]
+
+        page, count, free = self._run(work, write=False)
+        used = (count - free) * page
+        if c.path == ":memory:":
+            return StorageUsage(used, count * page, None)
+        allocated = sum(_file_size(f) for f in (c.path, c.path + "-wal"))
+        try:
+            disk_free: int | None = shutil.disk_usage(os.path.dirname(os.path.abspath(c.path))).free
+        except OSError:
+            disk_free = None
+        return StorageUsage(used, allocated, disk_free)
+
+    def _outside_transaction(self, work: Callable[[Any], None]) -> None:
+        """VACUUM など、トランザクションの外で実行する操作。"""
+        with self._lock:
+            if self._closed:
+                raise StorageError("閉じた Repository は使えません")
+            conn = self._connection()
+            try:
+                work(conn)
+            except sqlite3.Error as exc:
+                raise StorageError(f"{self._connector.describe()}: {_safe_message(exc)}", retryable=_sqlite_retryable(exc)) from exc
+
+    def reclaim_space(self) -> None:
+        if self._dialect.name != "sqlite":
+            return  # PostgreSQL は autovacuum に任せる
+
+        def work(conn: sqlite3.Connection) -> None:
+            conn.execute("PRAGMA incremental_vacuum").fetchall()  # auto_vacuum = INCREMENTAL の DB でだけ、実際に縮む
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()  # 読み手がいれば縮まないだけ(失敗ではない)
+            self._connector.limit_pages(conn)  # type: ignore[attr-defined]
+
+        self._outside_transaction(work)
+
+    def _require_sqlite_file(self, what: str) -> str:
+        c = self._connector
+        if not isinstance(c, SqliteConnector):
+            raise StorageError(f"{what}は SQLite の DB が対象です。PostgreSQL では pg_dump / VACUUM FULL を使ってください(docs/storage.md)")
+        if c.path == ":memory:":
+            raise StorageError(f"メモリ上の DB は{what}の対象ではありません")
+        return c.path
+
+    def backup(self, destination: str | os.PathLike[str]) -> None:
+        """SQLite のオンラインバックアップ(動いたまま、一貫した写し)。すでにあるファイルは上書きしない。"""
+        source = self._require_sqlite_file("バックアップ")
+        if not os.path.exists(source):
+            raise StorageError(f"DB がありません: {source}")
+        dest = os.fspath(destination)
+        try:
+            os.close(os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))  # 写しも、他のユーザーに読ませない
+        except FileExistsError as exc:
+            raise StorageError(f"すでにあります(上書きしません): {dest}") from exc
+        except OSError as exc:
+            raise StorageError(f"写しを作れません: {dest}: {exc.strerror or exc}") from exc
+
+        def work(conn: sqlite3.Connection) -> None:
+            target = sqlite3.connect(dest)
+            try:
+                conn.backup(target)
+            finally:
+                target.close()
+
+        try:
+            self._outside_transaction(work)
+        except BaseException:
+            os.unlink(dest)  # 中途半端な写しを残さない
+            raise
+
+    def compact(self) -> None:
+        """ファイルを作り直して小さくし、以後は少しずつ返せる形にする。作り直しの間は、同じ大きさほどの空きが要る。
+        ほかに開いている利用者(サービス)がいると失敗する。"""
+        self._require_sqlite_file("作り直し")
+
+        def work(conn: sqlite3.Connection) -> None:
+            busy = "DB を使っているものがあります。サービス(と、DB を開いているほかの操作)を止めてから実行してください"
+            try:
+                mode = conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0]  # WAL のままでは auto_vacuum を変えられない
+            except sqlite3.OperationalError as exc:
+                if not _sqlite_retryable(exc):
+                    raise
+                raise StorageError(busy, retryable=True) from exc
+            if str(mode).lower() != "delete":
+                raise StorageError(busy, retryable=True)
+            try:
+                self._connector.unlimit_pages(conn)  # type: ignore[attr-defined]
+                conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+                conn.execute("VACUUM")
+            finally:
+                conn.execute("PRAGMA journal_mode = WAL")
+                self._connector.limit_pages(conn)  # type: ignore[attr-defined]
+
+        self._outside_transaction(work)
 
     def counts(self) -> StorageCounts:
         def work(cur: Any) -> StorageCounts:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import stat
 from dataclasses import fields, is_dataclass
@@ -27,7 +28,8 @@ from netsentinel.flow import FlowConfig
 
 def test_empty_config_is_all_defaults_and_example_equals_defaults() -> None:
     assert parse_config("") == AppConfig()
-    assert parse_config(example_toml()) == AppConfig()  # 例と既定値のずれを防ぐ
+    shipped = dataclasses.replace(AppConfig(), storage=dataclasses.replace(AppConfig().storage, backend="sqlite"))
+    assert parse_config(example_toml()) == shipped  # 出荷時の設定は、保存先を SQLite にする以外は既定値のまま  # 例と既定値のずれを防ぐ
 
 
 def test_example_mentions_every_key_of_every_section() -> None:

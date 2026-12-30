@@ -29,7 +29,7 @@ notify_systemd = true         # systemd の Type=notify に READY / WATCHDOG を
 queue_mb = 16                 # 解析を待つフレームを溜めておく量の上限(MiB)。超えたぶんは捨てて数える(取りこぼしとして健全性に出る)。小型機は 8
 
 [storage]
-backend = "none"              # none | memory(テスト用)| sqlite(小規模・設定不要)| postgres(推奨)
+backend = "sqlite"            # sqlite(標準・設定不要)| postgres(任意。複数台の集中管理など)| memory(テスト用)| none(保存しない)
 path = "/var/lib/netsentinel/netsentinel.db"   # sqlite のファイル(0600 で作る)
 dsn_env = "NETSENTINEL_DSN"   # postgres: 接続文字列を入れた環境変数
 dsn_file = ""                 #   または、接続文字列を書いたファイル(0600 以下が必須)。パスワードをこの設定に書かないこと
@@ -45,13 +45,15 @@ purge_interval_s = 3600.0     # 古いデータを消す間隔
 purge_batch = 5000            # 1 回の DELETE で消す行数の上限(長いロックを避ける)
 traffic_grace_s = 120.0       # 1 分バケットは、終わってからこの秒数後に確定して保存する
 
-[storage.retention]           # 保存期間(日)。0 = 削除しない
+[storage.retention]           # 保存期間(日)と容量の上限。0 = 削除しない。LAN のほかの人の通信も記録されうるので、短めにしてある(docs/storage.md)
 flows_days = 30.0
-traffic_days = 365.0
+traffic_days = 365.0          # 1 分ごとの通信量(宛先は含まない)
 events_days = 180.0
-alerts_days = 365.0           # 検知のアラート
+alerts_days = 90.0            # 検知のアラート
 response_days = 365.0         # 対応(遮断)の記録と監査
-history_days = 90.0           # 「初めて」の記録と、ホストごとの 1 時間の要約(基準線の材料)
+history_days = 30.0           # 「初めて」の記録(宛先の名前 = SNI・ドメインを含む)と、ホストごとの 1 時間の要約
+max_size_mb = 2048            # 保存するデータの上限(MB)。超えそうなら古いフローから消し、アラートと学習は最後まで残す。0 = 上限なし
+min_free_mb = 512             # DB を置いたディスクの空きがこれを切ったら警告する(SQLite のみ)。0 = 調べない
 
 [flow]                        # フロー追跡(docs/flow.md)。時間はパケットの時刻
 tcp_idle_timeout_s = 300.0

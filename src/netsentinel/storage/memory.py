@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import threading
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any
 
 from netsentinel.core.errors import StorageError
@@ -34,6 +35,7 @@ from netsentinel.core.models import (
     Severity,
     Suppression,
     StorageCounts,
+    StorageUsage,
     TrafficPoint,
     TlsRow,
     TrafficRow,
@@ -41,6 +43,27 @@ from netsentinel.core.models import (
 from netsentinel.storage.schema import LATEST_VERSION
 
 _NS = 1_000_000_000
+
+
+def clean_text(value: Any) -> Any:
+    """保存・検索に使う文字列を、どの DB でも同じ形にする。PostgreSQL の TEXT は NUL を持てないので、見える表記に置き換える
+    (UTF-8 にできない文字も同じ)。文字列でないものは、そのまま返す。details などの JSON の中は、JSON の表記になるので変えない。"""
+    if not isinstance(value, str):
+        return value
+    return value.encode("utf-8", "backslashreplace").decode("utf-8").replace("\x00", "\\x00")
+
+
+def clean_record(record: Any) -> Any:
+    """dataclass / NamedTuple の文字列の欄に clean_text を当てた写し(変わらなければ、そのまま)。"""
+    names = getattr(record, "_fields", None) or [f.name for f in fields(record)]
+    changed = {}
+    for name in names:
+        v = getattr(record, name)
+        if isinstance(v, str) and (c := clean_text(v)) != v:
+            changed[name] = c
+    if not changed:
+        return record
+    return record._replace(**changed) if hasattr(record, "_replace") else replace(record, **changed)
 
 
 def packed_addr(text: str) -> bytes:
@@ -116,6 +139,7 @@ class MemoryRepository:
 
     # ---- run ----
     def start_run(self, started_ns: int, iface: str = "", meta: dict | None = None) -> int:
+        iface = clean_text(iface)
         with self._lock:
             self._check()
             rid = self._next()
@@ -127,7 +151,7 @@ class MemoryRepository:
             self._check()
             if run_id not in self._runs:
                 raise StorageError(f"run {run_id} はありません")
-            self._runs[run_id].update(ended_ns=ended_ns, reason=reason)
+            self._runs[run_id].update(ended_ns=ended_ns, reason=clean_text(reason))
 
     def close_stale_runs(self, now_ns: int) -> int:
         with self._lock:
@@ -173,7 +197,7 @@ class MemoryRepository:
             self._check()
             if run_id not in self._runs:
                 raise StorageError(f"run {run_id} はありません")
-            for ev in events:
+            for ev in map(clean_record, events):
                 self._events.append((self._next(), HealthEvent(ev.ts_ns, ev.level, ev.code, ev.message, run_id)))
             return len(events)
 
@@ -182,7 +206,7 @@ class MemoryRepository:
             self._check()
             if run_id not in self._runs:
                 raise StorageError(f"run {run_id} はありません")
-            for a in alerts:
+            for a in map(clean_record, alerts):
                 self._alerts.append((self._next(), replace(a, run_id=run_id, severity=Severity(int(a.severity)), confidence=Confidence(int(a.confidence))), dump_details(a.details)))
             return len(alerts)
 
@@ -191,7 +215,7 @@ class MemoryRepository:
         with self._lock:
             self._check()
             aid = self._next()
-            self._actions[aid] = replace(rec, id=aid)
+            self._actions[aid] = replace(clean_record(rec), id=aid)
             return aid
 
     def get_action(self, action_id: int) -> ActionRecord | None:
@@ -217,14 +241,15 @@ class MemoryRepository:
             cur = self._actions.get(action_id)
             if cur is None or cur.status not in allowed:
                 return False
-            self._actions[action_id] = replace(cur, status=status, updated_ns=now_ns, **fields)  # type: ignore[arg-type]
+            self._actions[action_id] = replace(cur, status=status, updated_ns=now_ns,
+                                               **{k: clean_text(v) for k, v in fields.items()})  # type: ignore[arg-type]
             return True
 
     def add_audit(self, entry: AuditEntry) -> int:
         with self._lock:
             self._check()
             aid = self._next()
-            self._audit.append(replace(entry, id=aid, detail=json.loads(dump_details(entry.detail))))
+            self._audit.append(replace(clean_record(entry), id=aid, detail=json.loads(dump_details(entry.detail))))
             return aid
 
     def query_audit(self, since_ns: int = 0, limit: int = 100, *, action_id: int | None = None) -> list[AuditEntry]:
@@ -271,7 +296,8 @@ class MemoryRepository:
     def query_alerts(self, since_ns: int = 0, limit: int = 100, *, detector: str | None = None, min_severity: int = 0,
                      addr: str | None = None, kind: str | None = None, text: str | None = None) -> list[Alert]:
         norm = str(ipaddress.ip_address(addr)) if addr is not None else None
-        needle = ascii_lower(text) if text else None
+        needle = ascii_lower(clean_text(text)) if text else None
+        detector, kind = clean_text(detector), clean_text(kind)
         with self._lock:
             self._check()
             hits = [(a.ts_ns, seq, a, js) for seq, a, js in self._alerts
@@ -288,7 +314,7 @@ class MemoryRepository:
             if sum(1 for r in self._suppressions.values() if r.expires_ns > rec.created_ns) >= MAX_SUPPRESSIONS:
                 raise ValueError(f"有効な抑止の規則は、最大 {MAX_SUPPRESSIONS} 件です。不要なものを終わらせてください")
             self._next_suppression += 1
-            self._suppressions[self._next_suppression] = replace(rec, id=self._next_suppression)
+            self._suppressions[self._next_suppression] = replace(clean_record(rec), id=self._next_suppression)
             return self._next_suppression
 
     def query_suppressions(self, now_ns: int, *, active_only: bool = True, limit: int = 1000) -> list[Suppression]:
@@ -370,7 +396,7 @@ class MemoryRepository:
     def upsert_seen(self, rows: Sequence[SeenRow]) -> int:
         with self._lock:
             self._check()
-            for r in rows:
+            for r in map(clean_record, rows):
                 key = (r.host, r.kind, r.value)
                 old = self._seen.get(key)
                 self._seen[key] = (r.first_ns, r.last_ns) if old is None else (min(old[0], r.first_ns), max(old[1], r.last_ns))
@@ -383,6 +409,7 @@ class MemoryRepository:
             return [SeenRow(k[0], k[1], k[2], v[0], v[1]) for k, v in top]
 
     def query_new_seen(self, since_first_ns: int, limit: int, *, host: str | None = None, kind: str | None = None) -> list[SeenRow]:
+        host, kind = clean_text(host), clean_text(kind)
         with self._lock:
             self._check()
             hit = [(k, v) for k, v in self._seen.items() if v[0] >= since_first_ns and (host is None or k[0] == host) and (kind is None or k[1] == kind)]
@@ -392,7 +419,7 @@ class MemoryRepository:
     def upsert_tls(self, rows: Sequence[TlsRow]) -> int:
         with self._lock:
             self._check()
-            for r in rows:
+            for r in map(clean_record, rows):
                 key = (r.host, r.ja4, r.sni, r.dst)
                 old = self._tls.get(key)
                 self._tls[key] = ((r.first_ns, r.last_ns, r.count) if old is None
@@ -400,6 +427,7 @@ class MemoryRepository:
             return len(rows)
 
     def query_tls(self, limit: int, *, host: str | None = None, ja4: str | None = None, sni: str | None = None) -> list[TlsRow]:
+        host, ja4, sni = clean_text(host), clean_text(ja4), clean_text(sni)
         with self._lock:
             self._check()
             items = [(k, v) for k, v in self._tls.items()
@@ -410,7 +438,7 @@ class MemoryRepository:
     def upsert_host_hours(self, rows: Sequence[HostHourRow]) -> int:
         with self._lock:
             self._check()
-            for r in rows:
+            for r in map(clean_record, rows):
                 key = (r.host, r.hour_s)
                 old = self._hours.get(key)
                 self._hours[key] = (r.ext_out, r.peers) if old is None else (max(old[0], r.ext_out), max(old[1], r.peers))
@@ -420,6 +448,26 @@ class MemoryRepository:
         with self._lock:
             self._check()
             return [HostHourRow(k[0], k[1], v[0], v[1]) for k, v in sorted(self._hours.items(), key=lambda kv: (kv[0][1], kv[0][0])) if k[1] >= since_hour_s]
+
+    # ---- 容量 ----
+    def usage(self) -> StorageUsage:
+        """メモリ上の大きさの見積もり(1 件あたりの概算)。ディスクは使わない。"""
+        with self._lock:
+            self._check()
+            used = (200 * len(self._flows) + 160 * len(self._traffic) + sum(80 + len(ev.message) for _, ev in self._events)
+                    + sum(150 + len(a.message) + len(js) for _, a, js in self._alerts) + sum(80 + len(k[2]) for k in self._seen)
+                    + sum(120 + len(k[2]) for k in self._tls) + 64 * len(self._hours) + 120 * len(self._actions) + 120 * len(self._audit))
+            return StorageUsage(used, used, None)
+
+    def reclaim_space(self) -> None:
+        with self._lock:
+            self._check()
+
+    def backup(self, destination: str | os.PathLike[str]) -> None:
+        raise StorageError("メモリ上の保存先は、バックアップできません(storage.backend = \"sqlite\" を使ってください)")
+
+    def compact(self) -> None:
+        raise StorageError("メモリ上の保存先は、作り直しの対象ではありません")
 
     def counts(self) -> StorageCounts:
         with self._lock:

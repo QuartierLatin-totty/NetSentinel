@@ -15,6 +15,7 @@ from test_live import frame
 from netsentinel.config import AgentSection, AppConfig, ServiceSection
 from netsentinel.core.models import Direction, InterfaceInfo, LinkType, OperState
 from netsentinel.service import Service
+from netsentinel.storage.retention import cutoffs
 
 
 def lo_frames(n: int):
@@ -78,7 +79,7 @@ def test_stop_request_is_honoured_quickly_even_with_a_long_tick(make_env) -> Non
     assert result == [0] and time.monotonic() - t0 < 3
 
 
-def test_pcap_import_never_starts_the_purger(tmp_path) -> None:
+def test_pcap_import_never_deletes_by_age(tmp_path) -> None:
     from netsentinel.pcap import PcapNgWriter
     from test_live import sample_frames
 
@@ -89,7 +90,8 @@ def test_pcap_import_never_starts_the_purger(tmp_path) -> None:
     cfg, _ = sqlite_cfg(tmp_path)
     svc = Service(cfg, pcap=p, install_signals=False)
     svc.run()
-    assert svc.purger is None  # 過去の pcap の時刻で、保存期間の削除をしてはいけない(取り込んだものを消してしまう)
+    # 過去の pcap の時刻で、保存期間の削除をしてはいけない(取り込んだものを消してしまう)。容量の上限だけは守る
+    assert set(cutoffs(svc.purger.policy, 10**19).values()) == {None}
 
 
 def test_loopback_in_copies_are_not_double_counted_when_listed_in_config(make_env) -> None:

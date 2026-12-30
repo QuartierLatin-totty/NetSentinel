@@ -15,7 +15,7 @@ from netsentinel.core.models.response import (
 )
 from netsentinel.core.models.raw_frame import Direction, FrameBatch, LinkType, RawFrame
 from netsentinel.core.models.suppression import MAX_ACTIVE as MAX_SUPPRESSIONS, MAX_REASON as MAX_SUPPRESSION_REASON, MAX_TTL_S as MAX_SUPPRESSION_TTL_S, Suppression
-from netsentinel.core.models.storage import SEEN_KINDS, PURGE_KINDS, FlowQuery, HealthEvent, HostHourRow, RunInfo, SeenRow, StorageCounts, TlsRow, TrafficRow
+from netsentinel.core.models.storage import SEEN_KINDS, PURGE_KINDS, FlowQuery, HealthEvent, HostHourRow, RunInfo, SeenRow, StorageCounts, StorageUsage, TlsRow, TrafficRow
 from netsentinel.core.models.tls_event import (
     STATUS_NAMES as TLS_STATUS_NAMES,
     TLS_DROPPED,
@@ -76,6 +76,7 @@ __all__ = [
     "TlsRow",
     "RunInfo",
     "StorageCounts",
+    "StorageUsage",
     "TrafficRow",
     "CaptureStats",
     "Counters",

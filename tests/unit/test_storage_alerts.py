@@ -32,7 +32,7 @@ def test_roundtrip_is_exact_including_details_and_unicode(repo, run) -> None:
     [got] = repo.query_alerts()
     assert got.run_id == run and got.severity is Severity.MEDIUM and isinstance(got.severity, Severity)
     assert (got.ts_ns, got.detector, got.kind, got.src, got.dst) == (a.ts_ns, a.detector, a.kind, a.src, a.dst)
-    assert got.message == a.message and got.details == a.details
+    assert got.message == "日本語 ✓ \\x00?" and got.details == a.details  # TEXT の列の NUL は、どの DB でも見える表記にする(JSON の中は元のまま)
 
 
 def test_confidence_and_subject_roundtrip_and_default(repo, run) -> None:

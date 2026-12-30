@@ -150,7 +150,7 @@ payload を見なくても分かる「多すぎる・失敗が多い・長すぎ
 - 名前は、公開サフィックス一覧を持たないので、登録ドメインは「最後の 2 つのラベル(`co.jp` のような一般的な 2 階層は 3 つ)」で近似する。
 - **学習期間**: ホストを初めて見てから `learning_hours`(既定 48 時間)は「学習中」。学習中は、「初めて」を根拠にも、基準線の検知にも使わない(最初の日は、何もかも初めてなので)。画面の「アラート」のタイルに、学習中のホスト数と残り時間が出る(API では `alerts.history`)。
 - **上限**: メモリは `max_entries`(既定 5 万件。1 件あたり約 0.4 KB で、上限いっぱいで約 20 MB)、1 ホストは `max_per_host`。上限を超えたら、**最後に見た時刻が古いものから忘れる**。1 ホストの上限に達したホストは、新しい記録を増やさず、「初めて」とも判定しない(`unknown`)。保存待ちの一覧も、同じ上限。
-- **保存**: 新しい記録と、最後に見た時刻が 1 時間以上進んだ記録だけを、60 秒ごと(と終了時)に書く(`StorageWriter` の別キュー。DB が遅くても、取り込みは止まらない)。起動時に、最後に見た時刻が新しい順に上限まで読み込む。DB の保存期間は `[storage.retention] history_days`(既定 90 日。0 = 消さない)。`[storage] store_history = false` で保存しない(再起動のたびに学習をやり直す)。
+- **保存**: 新しい記録と、最後に見た時刻が 1 時間以上進んだ記録だけを、60 秒ごと(と終了時)に書く(`StorageWriter` の別キュー。DB が遅くても、取り込みは止まらない)。起動時に、最後に見た時刻が新しい順に上限まで読み込む。DB の保存期間は `[storage.retention] history_days`(既定 30 日。0 = 消さない。容量の上限を超えそうなときは `docs/storage.md`)。`[storage] store_history = false` で保存しない(再起動のたびに学習をやり直す)。
 
 ### 他の検知の根拠に使う(単独では通知しない)
 
@@ -200,7 +200,7 @@ systemd のユニットは `ProtectHome=yes` なので、一覧は `/etc/netsent
 
 ## 設定
 
-`netsentinel config example` の `[detect]`、`[detect.port_scan|syn_flood|dns|dns_domain|dns_server|beacon|bad_ip|bad_name|ja4|tls]`、`[storage] store_alerts`、`[storage.retention] alerts_days`(既定 365 日・0 で消さない)。
+`netsentinel config example` の `[detect]`、`[detect.port_scan|syn_flood|dns|dns_domain|dns_server|beacon|bad_ip|bad_name|ja4|tls]`、`[storage] store_alerts`、`[storage.retention] alerts_days`(既定 90 日・0 で消さない)。
 未知のキー・型の違い・範囲外は、起動時に場所つきのエラーになる。`[detect] enabled = false` で、検知器そのものを作らない(コストゼロ)。
 
 ## しきい値の調整(`netsentinel detect`)

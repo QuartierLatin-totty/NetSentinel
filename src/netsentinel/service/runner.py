@@ -46,7 +46,7 @@ from netsentinel.service.monitor import Monitor, MonitorView
 from netsentinel.service.procstats import ProcessSampler
 from netsentinel.service.snapshot import view_to_dict
 from netsentinel.service.systemd import Notifier
-from netsentinel.storage import MemoryRepository, PostgresConnector, SqlRepository, SqliteConnector
+from netsentinel.storage import CapacityPolicy, MemoryRepository, PostgresConnector, SqlRepository, SqliteConnector
 from netsentinel.response.client import ResponderClient
 from netsentinel.response.manager import ResponseManager
 from netsentinel.service.analysis import build_analysis
@@ -81,7 +81,7 @@ def build_repository(cfg: AppConfig, env: Mapping[str, str]) -> Repository | Non
     if st.backend == "memory":
         return MemoryRepository()
     if st.backend == "sqlite":
-        return SqlRepository(SqliteConnector(st.path))
+        return SqlRepository(SqliteConnector(st.path, max_bytes=st.retention.max_size_mb << 20))
     from netsentinel.config.loader import read_secret_dsn  # noqa: PLC0415
 
     return SqlRepository(PostgresConnector(read_secret_dsn(st.dsn_env, st.dsn_file, env)))
@@ -151,6 +151,7 @@ class Service:
         self._localnets: LocalPrefixWatcher | None = None
         self.writer: StorageWriter | None = None
         self.purger: Purger | None = None
+        self._lost = 0  # 終了時点で、保存できずに失われた記録の数
         self.suppress_sync: SuppressionSync | None = None
         self._history_next = 0.0  # 次に、履歴(「初めて」の記録・1 時間の要約)を保存に回す時刻(monotonic)
         self.recorder: HealthEventRecorder | None = None
@@ -332,6 +333,12 @@ class Service:
             s = writer.stats() if writer is not None else None
             return (s.down, True, s.lost) if s is not None else (False, False, 0)
 
+        def capacity_probe() -> tuple[int | None, bool]:
+            c = self.purger.capacity_status if self.purger is not None else None
+            if c is None:
+                return None, False
+            return ((c.free_disk_bytes or 0) >> 20 if c.low_disk else None), c.over_limit
+
         response = self.response = self._make_response(replay)
         on_alert: list[Callable[[Alert], None]] = []
         if writer is not None and st.store_alerts:
@@ -343,6 +350,7 @@ class Service:
             stats_config=dataclasses.replace(cfg.stats, loopback_ifindexes=loopback),
             flow_config=dataclasses.replace(cfg.flow, loopback_ifindexes=loopback), health_config=cfg.health,
             clock=self._clock_ns, flow_exporters=exporters, storage_probe=probe if writer is not None else None,
+            capacity_probe=capacity_probe if writer is not None else None,
             detect_config=cfg.detect, on_alert=on_alert,
             extra_disabled=response.health_disabled if response is not None else None, history_rows=self._load_history(), tls_rows=self._load_tls())
         self.monitor = monitor
@@ -352,12 +360,16 @@ class Service:
         recorder = HealthEventRecorder(writer.add_event) if writer is not None and st.store_events else None
         self.recorder = recorder
         persister = TrafficPersister(monitor.traffic, writer.add_traffic, st.traffic_grace_s) if writer is not None and st.store_traffic else None
-        if self.repo is not None and not replay:
+        if self.repo is not None:
             r = st.retention
-            self.purger = Purger(self.repo, RetentionPolicy(r.flows_days, r.traffic_days, r.events_days, r.alerts_days, r.response_days, r.history_days), interval_s=st.purge_interval_s,
-                                 batch=st.purge_batch, clock_ns=self._clock_ns)
-            if monitor.detect is not None:
-                self.suppress_sync = SuppressionSync(self.repo, monitor.detect.set_suppressions, clock_ns=self._clock_ns)  # 誤検知の規則(CLI で記録)を反映
+            capacity = CapacityPolicy(r.max_size_mb << 20, r.min_free_mb << 20)
+            # 再生では、記録の時刻が過去なので、保存期間では消さない(容量の上限だけは守る。書けずに待つ時間が短いよう、間隔も短く)
+            days = (0,) * 6 if replay else (r.flows_days, r.traffic_days, r.events_days, r.alerts_days, r.response_days, r.history_days)
+            every_s = 1.0 if replay else 30.0
+            self.purger = Purger(self.repo, RetentionPolicy(*days), interval_s=st.purge_interval_s, batch=st.purge_batch,
+                                 clock_ns=self._clock_ns, capacity=capacity, first_delay_s=every_s, capacity_interval_s=every_s)
+        if self.repo is not None and not replay and monitor.detect is not None:
+            self.suppress_sync = SuppressionSync(self.repo, monitor.detect.set_suppressions, clock_ns=self._clock_ns)  # 誤検知の規則(CLI で記録)を反映
 
         source: Any = None
         error: list[BaseException] = []
@@ -424,7 +436,8 @@ class Service:
         if exc is not None:
             raise exc
         self.exit_reason = end_reason
-        return 0
+        # pcap の再生は「このファイルを解析して保存する」操作なので、保存できなかった記録があれば失敗として返す
+        return 1 if self._pcap is not None and self._lost else 0
 
     # ------------------------------------------------------------ API
     def _service_info(self, writer: StorageWriter | None) -> dict[str, Any]:
@@ -432,6 +445,10 @@ class Service:
         storage: dict[str, Any] = {"backend": self.cfg.storage.backend, "enabled": ws is not None}
         if ws is not None:
             storage |= {"down": ws.down, "queued": ws.queued, "lost": ws.lost, "written_flows": ws.written_flows, "run_id": writer.run_id if writer else None}
+        purger = self.purger
+        if purger is not None and (c := purger.capacity_status) is not None:
+            storage |= {"used_bytes": c.used_bytes, "allocated_bytes": c.allocated_bytes, "max_bytes": c.max_bytes,
+                        "free_disk_bytes": c.free_disk_bytes, "trimmed": purger.capacity_deleted}
         info: dict[str, Any] = {"mode": "pcap" if self._pcap is not None else "live", "agent": self._agent_state, "storage": storage,
                                 "process": self._sampler.sample()}
         if self.response is not None:
@@ -567,13 +584,16 @@ class Service:
             step("履歴の確定", lambda: self._flush_history(monitor, final=True))
         if self.suppress_sync is not None:
             step("誤検知の規則の反映の停止", self.suppress_sync.close)
-        if self.purger is not None:
+        # pcap の再生は、書き切る間も容量の上限を調べ続ける(上限いっぱいで止まった書き込みを、削除で進める)
+        if self.purger is not None and self._pcap is None:
             step("削除スレッドの停止", self.purger.close)
         if writer is not None:
             step("保存の書き切り", lambda: writer.close(self.cfg.service.shutdown_timeout_s))
-            lost = writer.stats().lost
+            self._lost = lost = writer.stats().lost
             if lost:
                 log.error("保存されずに失われた記録が %d 件あります", lost)
+        if self.purger is not None and self._pcap is not None:
+            step("削除スレッドの停止", self.purger.close)
         if self.repo is not None:
             run_id = writer.run_id if writer is not None else None
             if run_id is not None:

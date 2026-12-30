@@ -41,8 +41,9 @@ def test_sample_toml_is_the_built_in_example_plus_the_agent_user() -> None:
     # 違いは agent のユーザーの 1 行だけ(コードの例を変えたら、deploy も更新する)
     assert [ln.split("#")[0].rstrip() for ln in text.splitlines()] == [
         ln.split("#")[0].rstrip() for ln in example_toml().replace(default_line, deploy_line).splitlines()]
-    assert parse_config(example_toml()) == AppConfig()  # 例の値は、既定値と同じ
     default = AppConfig()
+    default = replace(default, storage=replace(default.storage, backend="sqlite"))  # 出荷時は SQLite に保存する
+    assert parse_config(example_toml()) == default  # ほかの例の値は、既定値と同じ
     assert parse_config(text) == replace(default, agent=replace(default.agent, users=("netsentinel-agent",)))
 
 

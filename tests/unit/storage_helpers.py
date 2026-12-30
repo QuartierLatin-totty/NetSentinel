@@ -9,6 +9,7 @@ import pytest
 
 from netsentinel.core.models import Counters, EndReason, FlowRecord, TcpState
 from netsentinel.storage import MemoryRepository, PostgresConnector, SqlRepository, SqliteConnector
+from netsentinel.storage.schema import TABLES
 
 NS = 1_000_000_000
 T0 = 1_700_000_000 * NS  # 60 の倍数ではない必要はないが、固定の基準時刻
@@ -39,6 +40,12 @@ def pg_dsn() -> str | None:
     return os.environ.get("NETSENTINEL_TEST_PG_DSN") or None
 
 
+def drop_tables(repo: SqlRepository) -> None:
+    """毎回まっさらな状態から(テスト専用の DB を指すこと!)。テーブル名は migration の定義から取るので、表が増えても漏れない。"""
+    with repo._lock:  # noqa: SLF001
+        repo._connection().execute(f"DROP TABLE IF EXISTS {', '.join(TABLES)} CASCADE")  # noqa: SLF001
+
+
 def make_repo(kind: str, tmp_path) -> SqlRepository | MemoryRepository:
     if kind == "memory":
         return MemoryRepository()
@@ -51,12 +58,7 @@ def make_repo(kind: str, tmp_path) -> SqlRepository | MemoryRepository:
         if dsn is None:
             pytest.skip("NETSENTINEL_TEST_PG_DSN が未設定(PostgreSQL の実 DB テストは利用者側で実行)")
         repo = SqlRepository(PostgresConnector(dsn))
-        # 毎回まっさらな状態から(テスト専用の DB を指すこと!)
-        from netsentinel.storage.sql import SqlRepository as _S  # noqa: F401
-
-        with repo._lock:  # noqa: SLF001
-            conn = repo._connection()  # noqa: SLF001
-            conn.execute("DROP TABLE IF EXISTS response_audit, response_actions, alerts, health_events, flows, traffic_minutes, runs, schema_migrations CASCADE")
+        drop_tables(repo)
         return repo
     raise AssertionError(kind)
 

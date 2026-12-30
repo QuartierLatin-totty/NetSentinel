@@ -11,6 +11,7 @@ import dataclasses
 import json
 import logging
 import os
+import shutil
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -35,6 +36,7 @@ from netsentinel.core.interfaces import Repository
 from netsentinel.core.models import FlowQuery, FlowRecord
 from netsentinel.core.timespec import parse_when
 from netsentinel.service.runner import Service, build_repository
+from netsentinel.storage.capacity import CapacityPolicy, enforce_capacity
 from netsentinel.storage.retention import PurgeResult, RetentionPolicy, purge
 
 EX_CONFIG = 78
@@ -152,6 +154,16 @@ def config_main(argv: Sequence[str] | None = None, *, env: dict[str, str] | None
     return 0
 
 
+def _disk_shortfall_mb(db: Path, max_size_mb: int) -> int:
+    """上限まで増えたとき、ディスクに何 MB 足りないか(調べられなければ 0)。"""
+    try:
+        free = shutil.disk_usage(db.parent).free
+        size = db.stat().st_size if db.exists() else 0
+    except OSError:
+        return 0
+    return max(max_size_mb - ((free + size) >> 20), 0)
+
+
 def readiness_warnings(cfg: AppConfig, env: dict[str, str] | os._Environ[str]) -> list[str]:
     """設定として正しいが、`run` で困りそうな点(エラーではない)。"""
     out = []
@@ -167,6 +179,9 @@ def readiness_warnings(cfg: AppConfig, env: dict[str, str] | os._Environ[str]) -
             out.append(str(exc))
     if st.backend == "sqlite" and not Path(st.path).parent.is_dir():
         out.append(f"[storage] path の親ディレクトリがありません: {Path(st.path).parent}")
+    elif st.backend == "sqlite" and st.retention.max_size_mb and (short := _disk_shortfall_mb(Path(st.path), st.retention.max_size_mb)) > 0:
+        out.append(f"[storage.retention] max_size_mb = {st.retention.max_size_mb} に対して、DB を置くディスクの空きが約 {short} MB 足りません。"
+                   "上限に達する前にディスクが満杯になりえます(max_size_mb を小さくしてください)")
     if cfg.api.enabled:
         try:
             read_api_token(cfg.api.token_env, cfg.api.token_file, env)
@@ -230,6 +245,8 @@ def db_main(argv: Sequence[str] | None = None, *, env: dict[str, str] | None = N
     for k in ("flows", "traffic", "events", "alerts"):
         sp.add_argument(f"--{k}-days", type=float, default=None)
     sp.add_argument("--batch", type=int, default=None)
+    add("backup", "SQLite の DB の写しを作る(サービスを動かしたままでよい。すでにあるファイルは上書きしない)").add_argument("destination")
+    add("compact", "SQLite のファイルを作り直して小さくする(サービスを止めてから)")
     sp = add("flows", "フローを検索する(新しい順)")
     sp.add_argument("--since", default="1h", help="例: 30m / 2h / 7d / ISO 8601(既定 1h)")
     sp.add_argument("--until", default=None)
@@ -271,6 +288,13 @@ def db_main(argv: Sequence[str] | None = None, *, env: dict[str, str] | None = N
             repo.close()
 
 
+def _usage_line(repo: Repository, cfg: AppConfig) -> str:
+    u, r = repo.usage(), cfg.storage.retention
+    limit = fmt_bytes(r.max_size_mb << 20) if r.max_size_mb else "なし"
+    line = f"データの大きさ: {fmt_bytes(u.used_bytes)}(ディスク上 {fmt_bytes(u.allocated_bytes)})/ 上限: {limit}"
+    return line if u.free_disk_bytes is None else line + f" / ディスクの空き: {fmt_bytes(u.free_disk_bytes)}"
+
+
 def _db_command(args: argparse.Namespace, cfg: AppConfig, repo: Repository, out, clock_ns: Callable[[], int]) -> int:
     now = clock_ns()
     cmd = args.cmd
@@ -284,19 +308,35 @@ def _db_command(args: argparse.Namespace, cfg: AppConfig, repo: Repository, out,
         for r in repo.runs(5) if c.schema_version else []:
             end = fmt_time(r.ended_ns) if r.ended_ns is not None else "実行中(または異常終了)"
             print(f"  run {r.run_id}: {fmt_time(r.started_ns)} → {end} {r.end_reason} {safe_text(r.iface)}", file=out)
+        print(_usage_line(repo, cfg), file=out)
+    elif cmd == "backup":
+        repo.backup(args.destination)
+        print(f"写しを作りました: {args.destination}(権限 0600。ほかの人の通信の記録を含みうるので、扱いに注意してください)", file=out)
+    elif cmd == "compact":
+        before = repo.usage().allocated_bytes
+        repo.compact()
+        print(f"作り直しました: {fmt_bytes(before)} → {fmt_bytes(repo.usage().allocated_bytes)}", file=out)
     elif cmd == "runs":
         for r in repo.runs(max(1, args.limit)):
             end = fmt_time(r.ended_ns) if r.ended_ns is not None else "-"
             print(f"{r.run_id}\t{fmt_time(r.started_ns)}\t{end}\t{safe_text(r.end_reason)}\t{safe_text(r.iface)}", file=out)
     elif cmd == "purge":
-        r = cfg.storage.retention
-        policy = RetentionPolicy(r.flows_days if args.flows_days is None else args.flows_days,
-                                 r.traffic_days if args.traffic_days is None else args.traffic_days,
-                                 r.events_days if args.events_days is None else args.events_days,
-                                 r.alerts_days if args.alerts_days is None else args.alerts_days,
-                                 r.response_days, r.history_days)
+        keep = cfg.storage.retention
+        policy = RetentionPolicy(keep.flows_days if args.flows_days is None else args.flows_days,
+                                 keep.traffic_days if args.traffic_days is None else args.traffic_days,
+                                 keep.events_days if args.events_days is None else args.events_days,
+                                 keep.alerts_days if args.alerts_days is None else args.alerts_days,
+                                 keep.response_days, keep.history_days)
         res: PurgeResult = purge(repo, policy, now, batch=args.batch or cfg.storage.purge_batch)
         print(f"削除: フロー {res.flows} / 通信量(分) {res.traffic} / イベント {res.events} / アラート {res.alerts} / 対応 {res.response} / 履歴 {res.history} / run {res.runs}", file=out)
+        capped = enforce_capacity(repo, CapacityPolicy(keep.max_size_mb << 20, keep.min_free_mb << 20), batch=args.batch or cfg.storage.purge_batch)
+        if capped.deleted:
+            print("容量の上限のために削除: " + " / ".join(f"{k} {v}" for k, v in capped.deleted.items()), file=out)
+        print(_usage_line(repo, cfg), file=out)
+        if capped.over_limit:
+            print("注意: 古いデータを消しても、容量の上限に収まりません(max_size_mb を大きくしてください)", file=out)
+        if capped.needs_compact:
+            print("注意: ファイルは上限より大きいままです。サービスを止めて `netsentinel db compact` で小さくできます", file=out)
     elif cmd == "flows":
         q = FlowQuery(since_ns=parse_when(args.since, now) if args.since else None, until_ns=parse_when(args.until, now) if args.until else None,
                       addr=args.addr, port=args.port, proto=args.proto, run_id=args.run, limit=args.limit)

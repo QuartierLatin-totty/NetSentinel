@@ -168,7 +168,7 @@ def test_database_failing_during_the_run_is_visible_in_health_and_never_blocks_a
     cfg = AppConfig(logging=QUIET, storage=StorageSection(backend="memory", flush_interval_s=0.05), service=ServiceSection(shutdown_timeout_s=0.5))
     svc = Service(cfg, repo=repo, pcap=pcap, install_signals=False)
     t0 = time.monotonic()
-    assert svc.run() == 0
+    assert svc.run() == 1  # pcap の再生は、保存できなかった記録があれば失敗として返す
     assert time.monotonic() - t0 < 10
     assert svc.monitor.traffic.totals().packets == EXPECTED  # 解析は DB に左右されない
     s = svc.writer.stats()

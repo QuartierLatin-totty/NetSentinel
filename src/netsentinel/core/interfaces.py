@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
@@ -27,6 +28,7 @@ from netsentinel.core.models import (
     Suppression,
     TlsRow,
     StorageCounts,
+    StorageUsage,
     TrafficPoint,
     TrafficRow,
 )
@@ -250,6 +252,22 @@ class Repository(Protocol):
         "response" は、監査記録と、終わった対応(TERMINAL_STATUSES)。まだ終わっていない対応は、古くても消さない。
         "history" は、「初めて」の記録(last_ns で判断)と、ホストごとの 1 時間の要約(その時間の終わりで判断)。
         "response" は、期限が cutoff_ns より前に切れた誤検知の抑止の規則も含む(監査記録と同じ保存期間)。"""
+        ...
+
+    def usage(self) -> StorageUsage:
+        """使っている量とディスクの空き。容量の方針(storage.capacity)が使う。"""
+        ...
+
+    def reclaim_space(self) -> None:
+        """消した分の場所を、できる範囲でディスクに返す(返せない DB では何もしない)。"""
+        ...
+
+    def backup(self, destination: str | os.PathLike[str]) -> None:
+        """動いたまま、一貫した写しを作る。対応していない DB は StorageError。"""
+        ...
+
+    def compact(self) -> None:
+        """ファイルを作り直して小さくする(ほかの利用者がいないときに)。対応していない DB は StorageError。"""
         ...
 
     def counts(self) -> StorageCounts: ...

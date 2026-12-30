@@ -86,6 +86,7 @@ class Monitor:
                  flow_exporters: Sequence[FlowExporter] = (), detect_config: DetectConfig | None = None,
                  on_alert: Sequence[Callable[[Alert], None]] = (),
                  storage_probe: Callable[[], tuple[bool, bool, int]] | None = None,
+                 capacity_probe: Callable[[], tuple[int | None, bool]] | None = None,
                  extra_disabled: Callable[[], tuple[str, ...]] | None = None,
                  history_rows: tuple[Sequence[SeenRow], Sequence[HostHourRow]] | None = None,
                  tls_rows: Sequence[TlsRow] | None = None) -> None:
@@ -105,6 +106,7 @@ class Monitor:
         self.flow = FlowTable([*flow_exporters, *([self.detect] if self.detect is not None else [])], fcfg)
         self._extra_disabled = extra_disabled  # () -> 止まっている部品の名前(対応マネージャなど、Monitor の外の部品)
         self._storage_probe = storage_probe  # () -> (down, enabled, lost): 保存層の状態を健全性に渡す
+        self._capacity_probe = capacity_probe  # () -> (空きが少ないときの残り MB, 上限に収まらないか)
         self.traffic = TrafficStats(scfg)
         self.dns = DnsStats(scfg, events=dns_events)
         self.flow_max = fcfg.max_flows
@@ -148,7 +150,9 @@ class Monitor:
             top_flows = cache[1]
         detect = self.detect.stats() if self.detect is not None else None
         st_down, st_enabled, st_lost = self._storage_probe() if self._storage_probe else (False, False, 0)
+        low_disk_mb, over_limit = self._capacity_probe() if self._capacity_probe else (None, False)
         sample = HealthSample(
+            storage_low_disk_mb=low_disk_mb, storage_over_limit=over_limit,
             frames_received=pipeline.frames_in, kernel_drops=pipeline.source.kernel_drops,
             agent_drops=pipeline.source.agent_drops, queue_drops=pipeline.frames_dropped,
             lost_batches=pipeline.source.lost_batches,
